@@ -325,8 +325,12 @@ final class LiveUpdateBackend: UpdateBackend {
     private var installer = UpdateInstaller()
     private let feed: URL
     private let app = Bundle.main.bundleURL
+    private let current: AppVersion?
+    /// The copy this process was started from, as it was at launch. Only this is ever replaced.
+    private let target = UpdateInstaller.Target.running()
 
     init(current: AppVersion?) {
+        self.current = current
         installer.userAgent = "Curtain/\(current?.description ?? "unknown")"
         feed = Self.feedURL()
     }
@@ -350,8 +354,9 @@ final class LiveUpdateBackend: UpdateBackend {
     }
 
     func prepare(_ release: ReleaseInfo, current: AppVersion?) async throws -> UpdateInstaller.Staged {
-        let installer = self.installer, app = self.app
-        return try await Task.detached { try await installer.prepare(release, over: app, current: current) }.value
+        guard let target else { throw UpdateInstaller.Failure.notTheRunningCopy }
+        let installer = self.installer
+        return try await Task.detached { try await installer.prepare(release, over: target, current: current) }.value
     }
 
     func reverify(_ staged: UpdateInstaller.Staged) async throws {
@@ -365,7 +370,7 @@ final class LiveUpdateBackend: UpdateBackend {
         UpdateInstaller.discard(staged, committed: committed)
     }
 
-    func checkReplaceable() throws { try UpdateInstaller.checkReplaceable(app) }
+    func checkReplaceable() throws { try UpdateInstaller.checkTarget(target, current: current) }
     func relaunch() { Updater.relaunch(app) }
 }
 

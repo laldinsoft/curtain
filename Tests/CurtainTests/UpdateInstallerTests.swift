@@ -12,7 +12,8 @@ import XCTest
 extension UpdateInstaller {
     /// Prepare, then commit straight away, as a manual install does.
     func install(_ release: ReleaseInfo, over installed: URL, current: AppVersion?) async throws -> AppVersion {
-        let s = try await prepare(release, over: installed, current: current)
+        guard let target = Target.capture(installed) else { throw Failure.notTheRunningCopy }
+        let s = try await prepare(release, over: target, current: current)
         do { try commit(s) } catch { UpdateInstaller.discard(s, committed: false); throw error }
         UpdateInstaller.discard(s, committed: true)
         return s.version
@@ -213,10 +214,103 @@ final class UpdateInstallerTests: XCTestCase {
         return i
     }
 
-    private func stage(_ newVersion: String, over installed: URL) throws -> UpdateInstaller.Staged {
-        let app = try makeApp(in: "staging", version: newVersion)
+    private func stage(_ newVersion: String, over installed: URL, folder: String = "staging") throws -> UpdateInstaller.Staged {
+        let app = try makeApp(in: folder, version: newVersion)
         return UpdateInstaller.Staged(version: AppVersion(newVersion)!, app: app, folder: app.deletingLastPathComponent(),
-                                      installed: installed, current: AppVersion(version(of: installed) ?? ""))
+                                      target: try XCTUnwrap(UpdateInstaller.Target.capture(installed)),
+                                      identity: UpdateInstaller.Identity.of(app), current: AppVersion(version(of: installed) ?? ""))
+    }
+
+    // MARK: Only the running copy is replaced (QA round 1, P1)
+
+    /// QA's probe: while 0.4.0 waits, the running 0.3.0 is moved aside and another bundle (a
+    /// newer Curtain, or another app) is put at its path. The update refuses, both bundles stay
+    /// exactly as they are, and nothing is deleted.
+    func testAReplacedCopyAtThePathIsRefusedAndKept() throws {
+        for newer in [true, false] {
+            let installed = try makeApp(in: "old-\(newer)", version: "0.3.0")
+            let s = try stage("0.4.0", over: installed, folder: "staging-\(newer)")
+            let fresh = try makeApp(in: "fresh-\(newer)", version: "0.5.0", id: newer ? UpdateInstaller.bundleID : "qa.other")
+            let moved = dir.appendingPathComponent("moved-\(newer).app")
+            try fm.moveItem(at: installed, to: moved)
+            try fm.moveItem(at: fresh, to: installed)
+            let before = try snapshot(installed), movedBefore = try snapshot(moved)
+            XCTAssertThrowsError(try lenient.commit(s)) {
+                if newer {
+                    XCTAssertEqual($0 as? UpdateInstaller.Failure, .newerInPlace("0.5.0"))
+                } else {
+                    XCTAssertEqual($0 as? UpdateInstaller.Failure, .targetChanged(installed.path))
+                }
+            }
+            UpdateInstaller.discard(s, committed: false)
+            XCTAssertEqual(try snapshot(installed), before, "the bundle now at the path is untouched")
+            XCTAssertEqual(try snapshot(moved), movedBefore, "the moved original is untouched")
+            XCTAssertFalse(fm.fileExists(atPath: s.folder.path), "only our own staged copy was removed")
+        }
+    }
+
+    func testAMovedOrChangedCopyIsRefused() throws {
+        // Moved away, nothing in its place.
+        let installed = try makeApp(in: "moved", version: "0.3.0")
+        let s = try stage("0.4.0", over: installed, folder: "staging-moved")
+        try fm.moveItem(at: installed, to: dir.appendingPathComponent("elsewhere.app"))
+        XCTAssertThrowsError(try lenient.commit(s)) { XCTAssertEqual($0 as? UpdateInstaller.Failure, .targetChanged(installed.path)) }
+        XCTAssertFalse(fm.fileExists(atPath: installed.path), "nothing was put there either")
+
+        // Same directory, one file changed.
+        let other = try makeApp(in: "changed", version: "0.3.0")
+        let t = try stage("0.4.0", over: other, folder: "staging-changed")
+        let icon = other.appendingPathComponent("Contents/Resources/x.icns")
+        try fm.createDirectory(at: icon.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([1]).write(to: icon)
+        XCTAssertThrowsError(try lenient.commit(t)) { XCTAssertEqual($0 as? UpdateInstaller.Failure, .targetChanged(other.path)) }
+        XCTAssertEqual(version(of: other), "0.3.0")
+        XCTAssertTrue(fm.fileExists(atPath: icon.path))
+    }
+
+    /// If another bundle takes the target's place after the last check (between the check and
+    /// the exchange), whatever comes out of the exchange isn't the copy we meant to replace,
+    /// so it is kept.
+    func testWhatComesOutOfTheExchangeIsDeletedOnlyIfItIsTheTarget() throws {
+        let installed = try makeApp(in: "race", version: "0.3.0")
+        let s = try stage("0.4.0", over: installed, folder: "staging-race")
+        let intruder = try makeApp(in: "intruder", version: "0.3.0", id: "qa.other")
+        var i = lenient
+        let path = installed.path, intruderPath = intruder.path, aside = dir.appendingPathComponent("aside.app").path
+        i.exchange = { a, b in
+            // The race: the target goes, another bundle arrives, then the exchange runs.
+            _ = rename(path, aside)
+            _ = rename(intruderPath, path)
+            return renamex_np(a, b, UInt32(RENAME_SWAP)) == 0 ? 0 : errno
+        }
+        try i.commit(s)
+        XCTAssertEqual(version(of: installed), "0.4.0")
+        XCTAssertFalse(UpdateInstaller.discard(s, committed: true))
+        let kept = s.app
+        XCTAssertEqual((NSDictionary(contentsOf: kept.appendingPathComponent("Contents/Info.plist")) as? [String: Any])?["CFBundleIdentifier"] as? String,
+                       "qa.other", "the displaced bundle is kept in staging")
+    }
+
+    func testTheRunningCopyIsOnlyTakenWhenItMatchesTheProcess() {
+        // The test runner is no app bundle with a matching version, so there is no target,
+        // and a backend without one refuses before downloading.
+        XCTAssertThrowsError(try UpdateInstaller.checkTarget(nil, current: AppVersion("0.3.0"))) {
+            XCTAssertEqual($0 as? UpdateInstaller.Failure, .notTheRunningCopy)
+        }
+    }
+
+    func testIdentityTracksTheDirectoryAndEveryFile() throws {
+        let app = try makeApp(in: "identity", version: "0.3.0")
+        let a = try XCTUnwrap(UpdateInstaller.Identity.of(app))
+        XCTAssertEqual(UpdateInstaller.Identity.of(app), a, "stable")
+        let copy = dir.appendingPathComponent("copy/Curtain.app")
+        try fm.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.copyItem(at: app, to: copy)
+        let b = try XCTUnwrap(UpdateInstaller.Identity.of(copy))
+        XCTAssertEqual(a.content, b.content, "same files")
+        XCTAssertNotEqual(a, b, "but another directory")
+        XCTAssertFalse(a.isSameDirectory(as: b))
+        XCTAssertNil(UpdateInstaller.Identity.of(dir.appendingPathComponent("none.app")))
     }
 
     func testCommitExchangesTheTwoCopiesThenDiscardsTheOld() throws {

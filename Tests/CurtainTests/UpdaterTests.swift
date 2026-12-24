@@ -42,8 +42,11 @@ final class FakeBackend: UpdateBackend {
         if holdPrepare { await withCheckedContinuation { prepareHold = $0 } }
         if let prepareError { throw prepareError }
         let u = URL(fileURLWithPath: "/nonexistent/staging/Curtain.app")
+        let identity = UpdateInstaller.Identity(device: 1, inode: 1, bundleID: UpdateInstaller.bundleID, version: current?.description,
+                                                build: nil, content: nil)
         return UpdateInstaller.Staged(version: release.version, app: u, folder: u.deletingLastPathComponent(),
-                                      installed: URL(fileURLWithPath: "/nonexistent/Curtain.app"), current: current)
+                                      target: .init(url: URL(fileURLWithPath: "/nonexistent/Curtain.app"), identity: identity),
+                                      identity: nil, current: current)
     }
 
     func reverify(_ staged: UpdateInstaller.Staged) async throws {
