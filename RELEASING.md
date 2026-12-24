@@ -26,7 +26,7 @@ twice (the app, then the disk image), so expect 10–20 minutes.
 
 ## What the in-app updater relies on
 
-From the release after 0.3.0, the app updates itself from
+From 0.4.0, the app updates itself from
 `api.github.com/repos/laldinsoft/curtain/releases/latest`.
 
 **How to publish (the rule for us).** Tag `vX.Y.Z`, equal to
