@@ -52,13 +52,17 @@ final class FakeBackend: UpdateBackend {
                                       target: target, current: current)
     }
 
-    func reverify(_ staged: UpdateInstaller.Staged) async throws {
+    static let verified = UpdateInstaller.Verified(device: 1, inode: 2)
+
+    func reverify(_ staged: UpdateInstaller.Staged) async throws -> UpdateInstaller.Verified {
         reverifies += 1
         if holdReverify { await withCheckedContinuation { reverifyHold = $0 } }
         if let reverifyError { throw reverifyError }
+        return Self.verified
     }
 
-    func swap(_ staged: UpdateInstaller.Staged) throws {
+    func swap(_ staged: UpdateInstaller.Staged, verified: UpdateInstaller.Verified) throws {
+        XCTAssertEqual(verified, Self.verified, "the swap gets what the check returned")
         commits += 1
         onSwap?()
         if let commitError { throw commitError }
@@ -474,8 +478,8 @@ final class UpdaterTests: XCTestCase {
             var fetches = 0
             func fetchRelease() async throws -> ReleaseInfo { fetches += 1; throw Down() }
             func prepare(_ release: ReleaseInfo, current: AppVersion?) async throws -> UpdateInstaller.Staged { throw Down() }
-            func reverify(_ staged: UpdateInstaller.Staged) async throws {}
-            func swap(_ staged: UpdateInstaller.Staged) throws {}
+            func reverify(_ staged: UpdateInstaller.Staged) async throws -> UpdateInstaller.Verified { FakeBackend.verified }
+            func swap(_ staged: UpdateInstaller.Staged, verified: UpdateInstaller.Verified) throws {}
             func discard(_ staged: UpdateInstaller.Staged, committed: Bool) -> UpdateInstaller.Cleanup { .removed }
             func checkReplaceable() throws {}
             func relaunch() -> Bool { true }
@@ -500,8 +504,8 @@ final class UpdaterTests: XCTestCase {
             init(_ inner: FakeBackend) { self.inner = inner }
             func fetchRelease() async throws -> ReleaseInfo { if broken { throw Down() }; return try await inner.fetchRelease() }
             func prepare(_ r: ReleaseInfo, current: AppVersion?) async throws -> UpdateInstaller.Staged { try await inner.prepare(r, current: current) }
-            func reverify(_ s: UpdateInstaller.Staged) async throws { try await inner.reverify(s) }
-            func swap(_ s: UpdateInstaller.Staged) throws { try inner.swap(s) }
+            func reverify(_ s: UpdateInstaller.Staged) async throws -> UpdateInstaller.Verified { try await inner.reverify(s) }
+            func swap(_ s: UpdateInstaller.Staged, verified: UpdateInstaller.Verified) throws { try inner.swap(s, verified: verified) }
             func discard(_ s: UpdateInstaller.Staged, committed: Bool) -> UpdateInstaller.Cleanup { inner.discard(s, committed: committed) }
             func checkReplaceable() throws {}
             func relaunch() -> Bool { inner.relaunch() }

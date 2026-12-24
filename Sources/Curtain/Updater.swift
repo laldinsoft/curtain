@@ -11,9 +11,11 @@ protocol UpdateBackend: AnyObject {
     func prepare(_ release: ReleaseInfo, current: AppVersion?) async throws -> UpdateInstaller.Staged
     /// Check the staged app again. Slow (signature and Gatekeeper), so it runs before
     /// the final go-ahead.
-    func reverify(_ staged: UpdateInstaller.Staged) async throws
+    /// Returns the staged folder as verified.
+    func reverify(_ staged: UpdateInstaller.Staged) async throws -> UpdateInstaller.Verified
     /// Only the exchange. Quick and synchronous: called straight after the final go-ahead.
-    func swap(_ staged: UpdateInstaller.Staged) throws
+    /// Refuses a staged folder other than the one `reverify` checked.
+    func swap(_ staged: UpdateInstaller.Staged, verified: UpdateInstaller.Verified) throws
     /// After an exchange, moves what came out to the Trash; otherwise removes the staging.
     @discardableResult
     func discard(_ staged: UpdateInstaller.Staged, committed: Bool) -> UpdateInstaller.Cleanup
@@ -373,8 +375,9 @@ final class Updater {
         }
         guard allowed(s, click: click) else { state = .ready(s.version); return }
         busy = true
+        let verified: UpdateInstaller.Verified
         do {
-            try await backend.reverify(s)
+            verified = try await backend.reverify(s)
         } catch {
             busy = false
             backend.discard(s, committed: false)
@@ -389,7 +392,7 @@ final class Updater {
             return
         }
         do {
-            try backend.swap(s)
+            try backend.swap(s, verified: verified)
         } catch {
             busy = false
             backend.discard(s, committed: false)
@@ -498,12 +501,14 @@ final class LiveUpdateBackend: UpdateBackend {
         return try await Task.detached { try await installer.prepare(release, over: target, current: current) }.value
     }
 
-    func reverify(_ staged: UpdateInstaller.Staged) async throws {
+    func reverify(_ staged: UpdateInstaller.Staged) async throws -> UpdateInstaller.Verified {
         let installer = self.installer
-        try await Task.detached { try installer.reverify(staged) }.value
+        return try await Task.detached { try installer.reverify(staged) }.value
     }
 
-    func swap(_ staged: UpdateInstaller.Staged) throws { try installer.swap(staged) }
+    func swap(_ staged: UpdateInstaller.Staged, verified: UpdateInstaller.Verified) throws {
+        try installer.swap(staged, verified: verified)
+    }
 
     func discard(_ staged: UpdateInstaller.Staged, committed: Bool) -> UpdateInstaller.Cleanup {
         installer.discard(staged, committed: committed)

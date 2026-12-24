@@ -313,23 +313,37 @@ struct UpdateInstaller: Sendable {
 
     /// Checks the staged app again: time has passed since `prepare`. This can take a
     /// second or more (`spctl` runs), so it comes *before* the final go-ahead, and
-    /// `swap` after it does nothing but the exchange.
-    func reverify(_ staged: Staged) throws {
+    /// `swap` after it does nothing but the exchange. Returns the staged folder's volume and
+    /// inode, the same before and after the check, so `swap` can refuse any other folder.
+    func reverify(_ staged: Staged) throws -> Verified {
+        guard let before = Verified.of(staged.app) else { throw Failure.untrustedApp("the staged copy is missing") }
         try verify(app: staged.app, announced: staged.version, current: staged.current)
+        guard Verified.of(staged.app) == before else { throw Failure.untrustedApp("the staged copy changed") }
+        return before
+    }
+
+    /// The staged folder as verified: its volume and inode.
+    struct Verified: Sendable, Equatable {
+        let device: UInt64
+        let inode: UInt64
+
+        /// Nil unless `url` is a directory (not a link).
+        static func of(_ url: URL) -> Verified? {
+            Found.at(url).map { Verified(device: $0.device, inode: $0.inode) }
+        }
     }
 
     /// Re-verify, then swap, with no gate in between (tests and tools; the app goes through
     /// `Updater.commitIfAllowed`, which checks the curtain between the two).
     func commit(_ staged: Staged) throws {
-        try reverify(staged)
-        try swap(staged)
+        try swap(staged, verified: try reverify(staged))
     }
 
-    /// Exchanges the staged app with the installed one in a single rename. Quick: the cheap
-    /// target check (a stat and a plist read), then one system call. A copy moved, replaced
-    /// or already newer is refused untouched. The incoming app was verified by `reverify`,
-    /// off the main thread, before the final go-ahead.
-    func swap(_ staged: Staged) throws {
+    /// Exchanges the staged app with the installed one in a single rename. Quick: the staged
+    /// folder must still be the one `reverify` checked (a stat), the target passes the cheap
+    /// check (a stat and a plist read), then one system call. Anything else is refused untouched.
+    func swap(_ staged: Staged, verified: Verified) throws {
+        guard Verified.of(staged.app) == verified else { throw Failure.untrustedApp("the staged copy changed") }
         try Self.checkTarget(staged.target)
         let status = exchange(staged.app.path, staged.installed.path)
         guard status == 0 else {

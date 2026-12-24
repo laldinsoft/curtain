@@ -361,6 +361,40 @@ final class UpdateInstallerTests: XCTestCase {
         XCTAssertEqual(version(of: dir.appendingPathComponent("aside.app")), "0.3.0", "the original, moved aside, is untouched")
     }
 
+    /// QA round 3 blocker: the exchange takes only the staged folder that was verified. The
+    /// same folder goes in; a different folder at the staging path (here an empty one) is
+    /// refused before the exchange, which is never called.
+    func testTheExchangeTakesOnlyTheFolderThatWasVerified() throws {
+        final class Calls: @unchecked Sendable { var count = 0 }
+        for different in [false, true] {
+            let installed = try makeApp(in: "installed-\(different)", version: "0.3.0")
+            let s = try stage("0.4.0", over: installed, folder: "staging-\(different)")
+            var i = lenient
+            let calls = Calls()
+            i.exchange = { _, _ in calls.count += 1; return ENOTSUP }  // records, moves nothing
+            let verified = try i.reverify(s)
+            if different {
+                try fm.moveItem(at: s.app, to: s.folder.appendingPathComponent("verified-aside.app"))
+                try fm.createDirectory(at: s.app, withIntermediateDirectories: false)
+            }
+            XCTAssertThrowsError(try i.swap(s, verified: verified)) {
+                if different {
+                    XCTAssertEqual($0 as? UpdateInstaller.Failure, .untrustedApp("the staged copy changed"))
+                } else {
+                    XCTAssertEqual($0 as? UpdateInstaller.Failure, .swapUnsupported(installed.deletingLastPathComponent().path))
+                }
+            }
+            XCTAssertEqual(calls.count, different ? 0 : 1, different ? "no exchange for another folder" : "the verified folder reaches the exchange")
+            XCTAssertEqual(version(of: installed), "0.3.0")
+        }
+        // And a missing staged folder.
+        let installed = try makeApp(in: "installed-gone", version: "0.3.0")
+        let s = try stage("0.4.0", over: installed, folder: "staging-gone")
+        let verified = try lenient.reverify(s)
+        try fm.removeItem(at: s.app)
+        XCTAssertThrowsError(try lenient.swap(s, verified: verified))
+    }
+
     func testTheRunningCopyIsOnlyTakenWhenItMatchesTheProcess() {
         // The test runner is no app bundle with our id, so there is no target, and a backend
         // without one refuses before downloading.

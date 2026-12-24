@@ -40,10 +40,10 @@ final class HeldInstallTests: XCTestCase {
 
         func fetchRelease() async throws -> ReleaseInfo { try await b.fetchRelease() }
         func prepare(_ r: ReleaseInfo, current: AppVersion?) async throws -> UpdateInstaller.Staged { try await b.prepare(r, current: current) }
-        func reverify(_ s: UpdateInstaller.Staged) async throws { try await b.reverify(s) }
-        func swap(_ s: UpdateInstaller.Staged) throws {
+        func reverify(_ s: UpdateInstaller.Staged) async throws -> UpdateInstaller.Verified { try await b.reverify(s) }
+        func swap(_ s: UpdateInstaller.Staged, verified: UpdateInstaller.Verified) throws {
             observed.append("swap \(c.machine.phase) open \(c.now - c.openSince)")
-            try b.swap(s)
+            try b.swap(s, verified: verified)
         }
         func relaunch() -> Bool { observed.append("relaunch"); return b.relaunch() }
         func checkReplaceable() throws {}
