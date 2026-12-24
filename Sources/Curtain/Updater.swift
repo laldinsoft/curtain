@@ -74,6 +74,9 @@ final class Updater {
     private(set) var pending: ReleaseInfo?
     /// A newer release downloaded and verified, waiting for the curtain (or a click).
     private(set) var staged: UpdateInstaller.Staged?
+    /// The last check succeeded and found the staged version still the latest. False after a
+    /// failed check: the waiting copy then goes in only on a fresh click.
+    private(set) var confirmed = false
     /// The user's click on Install: for which version, and how many times the curtain had
     /// closed by then. It goes in straight away only if the curtain hasn't closed since;
     /// otherwise at the next quiet minute, even with automatic installs off.
@@ -153,6 +156,7 @@ final class Updater {
         case .available(let v): return "Version \(v) is available\(checked)"
         case .downloading(let v): return "Downloading \(v)…"
         case .ready(let v):
+            if !confirmed { return "Version \(v) is ready · waits for the next successful check, or install it now" }
             let declinedThis = declined?.version == v
             return approval?.version == v || (autoInstall() && !declinedThis)
                 ? "Version \(v) is ready and installs once the curtain has been open a minute" : "Version \(v) is ready to install"
@@ -178,16 +182,20 @@ final class Updater {
         }
     }
 
-    /// A waiting copy goes in if it may; either way a due check still runs, so a copy that
-    /// waits for days can't hide a newer release.
+    /// A due check runs first, so a copy that has waited past a check can't go in on stale
+    /// information; then a waiting copy goes in if it may. After a failed check the waiting
+    /// copy isn't confirmed, so it waits, and the check is retried hourly instead of daily.
     func tick() async {
         guard !busy, installed == nil else { return }
-        if staged != nil { await commitIfAllowed(click: nil) }
-        guard !busy, installed == nil else { return }
-        if autoCheck(), UpdateTiming.checkIsDue(last: lastChecked, now: now()) {
+        let interval: TimeInterval = staged != nil && !confirmed ? Self.unconfirmedRetry : 24 * 3600
+        if autoCheck(), UpdateTiming.checkIsDue(last: lastChecked, now: now(), interval: interval) {
             await check(userInitiated: false)
         }
+        guard !busy, installed == nil else { return }
+        if staged != nil { await commitIfAllowed(click: nil) }
     }
+
+    static let unconfirmedRetry: TimeInterval = 3600
 
     // MARK: Windows
 
@@ -236,6 +244,8 @@ final class Updater {
         } catch {
             if !userInitiated { lastChecked = now() }  // don't retry a failing feed every minute
             busy = false
+            // A waiting copy isn't installed by itself again until a check succeeds.
+            confirmed = false
             state = .failed(error.localizedDescription)
             if userInitiated { inform("Couldn't check for updates.", error.localizedDescription) }
             // Nothing from an earlier check is installed on the strength of a failed one.
@@ -246,6 +256,7 @@ final class Updater {
         if let s = staged {
             if s.version == release.version {
                 pending = release
+                confirmed = true
                 state = .ready(s.version)
                 if userInitiated, await offer(release) == .install { await commitIfAllowed(click: closeCount()) }
                 return
@@ -279,9 +290,16 @@ final class Updater {
 
     // MARK: Install
 
-    /// "Install … and Relaunch" from the menu.
-    func installPending() async {
+    /// "Install X and Relaunch" from the menu, where `shown` is the X on the item. If the
+    /// offer has changed since the menu was drawn, the current one is offered in a window
+    /// instead, so a click never installs a version the user didn't see.
+    func installPending(shown: AppVersion? = nil) async {
         if let installed { informRestart(installed); return }
+        let offered = staged?.version ?? pending?.version
+        if let shown, shown != offered {
+            guard let release = pending, release.version == offered,
+                  await offer(release) == .install else { return }
+        }
         let click = closeCount()
         if staged != nil { await commitIfAllowed(click: click); return }
         guard let pending else { return }
@@ -299,6 +317,7 @@ final class Updater {
             state = .downloading(release.version)
             let s = try await backend.prepare(release, current: current)
             staged = s
+            confirmed = true  // staged from the release a check has just confirmed
             state = .ready(s.version)
         } catch {
             busy = false
@@ -312,13 +331,14 @@ final class Updater {
     /// Whether the staged `s` may go in now:
     /// - a click in the current open period (the curtain hasn't closed since) needs only the
     ///   curtain open;
-    /// - anything else needs a quiet minute, and either the user's click for this version or
-    ///   automatic installs (not for a version declined within the last day).
+    /// - anything else needs a quiet minute, the last check to have confirmed this version,
+    ///   and either the user's click for this version or automatic installs (not for a
+    ///   version declined within the last day).
     private func allowed(_ s: UpdateInstaller.Staged, click: Int?) -> Bool {
         let approvedThis = approval?.version == s.version
         if click != nil, approvedThis, approval?.closes == closeCount(), canAct() { return true }
         let declinedThis = declined.map { $0.version == s.version && now().timeIntervalSince($0.at) < Self.declineHold } ?? false
-        return (approvedThis || (autoInstall() && !declinedThis)) && isQuiet()
+        return confirmed && (approvedThis || (autoInstall() && !declinedThis)) && isQuiet()
     }
 
     /// Puts the staged update in, in this order:

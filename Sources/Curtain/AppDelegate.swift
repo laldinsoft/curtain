@@ -69,7 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         menu.onCheckForUpdates = { Task { await updater.check(userInitiated: true) } }
-        menu.onInstallUpdate = { Task { await updater.installPending() } }
+        menu.onInstallUpdate = { shown in Task { await updater.installPending(shown: shown) } }
         menu.onToggleOption = { [unowned self] key in
             // "Install Automatically" is greyed out, and shows off, while checking is off.
             options[key].toggle()

@@ -18,7 +18,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     var onClose: (() -> Void)?
     var onToggleOption: ((CurtainOptions.Key) -> Void)?
     var onCheckForUpdates: (() -> Void)?
-    var onInstallUpdate: (() -> Void)?
+    /// Called with the version the item showed when it was chosen.
+    var onInstallUpdate: ((AppVersion?) -> Void)?
     var onToggleLogin: (() -> Void)?
     var onSoftwareInput: (() -> Void)?
     var onAbout: (() -> Void)?
@@ -79,7 +80,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         check.indentationLevel = 1
         menu.addItem(check)
         installUpdate.target = self
-        installUpdate.action = #selector(installUpdateNow)
+        installUpdate.action = #selector(installUpdateNow(_:))
         installUpdate.indentationLevel = 1
         installUpdate.isHidden = true
         menu.addItem(installUpdate)
@@ -119,6 +120,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     /// `install` is the version waiting to go in, if any.
     func updateUpdates(status: String, install: AppVersion?, busy: Bool) {
         updateStatus.title = status
+        installUpdate.representedObject = install?.description
         if let install {
             installUpdate.title = "Install \(install) and Relaunch"
             installUpdate.isHidden = false
@@ -153,7 +155,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         onToggleOption?(key)
     }
     @objc private func checkForUpdates() { onCheckForUpdates?() }
-    @objc private func installUpdateNow() { onInstallUpdate?() }
+    @objc private func installUpdateNow(_ sender: NSMenuItem) {
+        onInstallUpdate?((sender.representedObject as? String).flatMap(AppVersion.init))
+    }
     @objc private func toggleLogin() { onToggleLogin?() }
     @objc private func softwareInput() { onSoftwareInput?() }
     @objc private func showAbout() { onAbout?() }

@@ -31,9 +31,13 @@ final class FakeBackend: UpdateBackend {
         release = try! UpdateFeed.parse(Data(json.utf8))
     }
 
+    /// Thrown by every fetch while set: the feed is down.
+    var fetchError: Error?
+
     func fetchRelease() async throws -> ReleaseInfo {
         fetches += 1
         if holdFetch { await withCheckedContinuation { fetchHold = $0 } }
+        if let fetchError { throw fetchError }
         return release
     }
 
@@ -631,6 +635,101 @@ final class UpdaterTests: XCTestCase {
         try FileManager.default.removeItem(at: left)
         XCTAssertFalse(next.statusText.contains(left.path))
         XCTAssertNil(makeUpdater().leftover, "forgotten once it is gone")
+    }
+
+    // MARK: QA round 2, generic
+
+    /// A copy waits behind the curtain; a day later the check and the install are due at the
+    /// same tick. The check runs first, so a withdrawn or superseded copy never goes in.
+    func testADueCheckRunsBeforeAWaitingCopyMayGoIn() async {
+        for latest in ["0.3.0", "0.4.0", "0.5.0"] {
+            backend = FakeBackend()
+            curtain = FakeCurtain()
+            UserDefaults(suiteName: suite)!.removePersistentDomain(forName: suite)
+            var clock = Date(timeIntervalSince1970: 1_800_000_000)
+            let u = makeUpdater()
+            u.now = { clock }
+            curtain.close()
+            await u.check(userInitiated: false)
+            XCTAssertEqual(u.staged?.version, AppVersion("0.4.0"))
+            backend.publish(latest)
+            curtain.open()
+            clock += 24 * 3600
+            curtain.wait(24 * 3600)
+            await u.tick()
+            XCTAssertEqual(backend.fetches, 2, latest)
+            XCTAssertEqual(u.installed, latest == "0.3.0" ? nil : AppVersion(latest), latest)
+        }
+    }
+
+    /// A check fails while a copy waits: it isn't installed by itself, the check is retried
+    /// hourly, and once one succeeds it goes in. A fresh click still installs it meanwhile.
+    func testAfterAFailedCheckAWaitingCopyWaitsForASuccessfulOne() async {
+        struct Down: Error {}
+        var clock = Date(timeIntervalSince1970: 1_800_000_000)
+        let u = makeUpdater()
+        u.now = { clock }
+        curtain.close()
+        await u.check(userInitiated: false)
+        XCTAssertTrue(u.confirmed)
+        backend.fetchError = Down()
+        clock += 24 * 3600
+        await u.tick()  // due, fails, while closed
+        XCTAssertFalse(u.confirmed)
+        curtain.open(); curtain.wait(60)
+        clock += 60
+        await u.tick()
+        XCTAssertEqual(backend.commits, 0, "not on stale information")
+        XCTAssertTrue(u.statusText.contains("waits for the next successful check"), u.statusText)
+        XCTAssertEqual(backend.fetches, 2, "no retry within the hour")
+        clock += 3600
+        await u.tick()
+        XCTAssertEqual(backend.fetches, 3, "retried after an hour, not a day")
+        XCTAssertEqual(backend.commits, 0)
+        backend.fetchError = nil
+        clock += 3600
+        await u.tick()
+        XCTAssertEqual(backend.fetches, 4)
+        XCTAssertEqual(backend.commits, 1, "confirmed, then installed")
+    }
+
+    func testAFreshClickInstallsAnUnconfirmedCopy() async {
+        struct Down: Error {}
+        let u = makeUpdater()
+        curtain.close()
+        await u.check(userInitiated: false)
+        curtain.open()
+        backend.fetchError = Down()
+        await u.check(userInitiated: true)  // fails: not confirmed any more
+        XCTAssertFalse(u.confirmed)
+        await u.installPending(shown: AppVersion("0.4.0"))
+        XCTAssertEqual(backend.commits, 1, "the user's own click")
+    }
+
+    /// The menu was drawn for 0.4.0; a background check then found 0.5.0. Choosing the item
+    /// offers 0.5.0 in a window instead of installing a version the user didn't see.
+    func testTheMenuItemInstallsOnlyTheVersionItShows() async {
+        for stagedFirst in [false, true] {
+            backend = FakeBackend()
+            prompts = FakePrompts()
+            autoInstall = stagedFirst
+            if stagedFirst { curtain.close() }
+            let u = makeUpdater()
+            await u.check(userInitiated: false)
+            XCTAssertEqual((u.staged?.version ?? u.pending?.version), AppVersion("0.4.0"))
+            let shown = AppVersion("0.4.0")
+            backend.publish("0.5.0")
+            await u.check(userInitiated: false)
+            if stagedFirst { curtain.open() }
+            prompts.accepts = false
+            await u.installPending(shown: shown)
+            XCTAssertEqual(prompts.offers, 1, "asked about 0.5.0")
+            XCTAssertEqual(backend.commits, 0, "declined: nothing installed")
+            prompts.accepts = true
+            await u.installPending(shown: shown)
+            XCTAssertEqual(u.installed, AppVersion("0.5.0"), "accepted in the window: 0.5.0")
+            curtain = FakeCurtain()
+        }
     }
 
     // MARK: Trading Clock's tests, restored
