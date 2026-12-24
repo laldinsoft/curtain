@@ -337,6 +337,59 @@ final class HeldInstallTests: XCTestCase {
         }
     }
 
+    // MARK: QA round 3
+
+    /// The daily check falls due while a waiting copy is being verified (at 86,399 s, then two
+    /// seconds pass). The check runs first: the release was withdrawn, so nothing goes in.
+    /// Both the automatic and the held path.
+    func testACheckThatFallsDueDuringVerificationComesFirst() async {
+        for held in [false, true] {
+            let r = Rig()
+            defer { r.clean() }
+            r.auto = !held
+            if held {
+                let t = await r.suspend(1)          // click Install, then the curtain closes
+                r.c.close(); await r.resume(t)
+            } else {
+                r.c.close(); await r.u.check(userInitiated: false)
+            }
+            XCTAssertNotNil(r.u.staged)
+            r.c.open(); r.c.wait(60)
+            r.clock += 86_399
+            r.b.holdReverify = true
+            let tick = Task { await r.u.tick() }
+            for _ in 0..<1000 where r.b.reverifyHold == nil { await Task.yield() }
+            r.b.publish("0.3.0")                    // withdrawn meanwhile
+            r.clock += 2
+            await r.u.tick()                         // busy: does nothing
+            r.b.holdReverify = false
+            r.b.resumeReverify()
+            await tick.value
+            let label = held ? "held" : "automatic"
+            XCTAssertEqual(r.b.fetches, 2, "\(label): checked before the decision")
+            XCTAssertEqual(r.b.commits, 0, "\(label): the withdrawn copy didn't go in")
+            XCTAssertNil(r.u.staged, label)
+        }
+    }
+
+    func testACheckThatFallsDueDuringVerificationThenInstallsTheSameVersion() async {
+        let r = Rig()
+        defer { r.clean() }
+        r.auto = true
+        r.c.close(); await r.u.check(userInitiated: false)
+        r.c.open(); r.c.wait(60)
+        r.clock += 86_399
+        r.b.holdReverify = true
+        let tick = Task { await r.u.tick() }
+        for _ in 0..<1000 where r.b.reverifyHold == nil { await Task.yield() }
+        r.clock += 2
+        r.b.holdReverify = false
+        r.b.resumeReverify()
+        await tick.value
+        XCTAssertEqual(r.b.fetches, 2)
+        XCTAssertEqual(r.b.commits, 1, "still the latest: installed after the check")
+    }
+
     // MARK: QA's other probes, kept
 
     func testFailuresBehindTheCurtainShowNothing() async {

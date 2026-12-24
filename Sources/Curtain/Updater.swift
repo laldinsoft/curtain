@@ -206,15 +206,18 @@ final class Updater {
     /// copy isn't confirmed, so it waits, and the check is retried hourly instead of daily.
     func tick() async {
         guard !busy, installed == nil else { return }
-        let interval: TimeInterval = staged != nil && !confirmed ? Self.unconfirmedRetry : 24 * 3600
-        if autoCheck(), UpdateTiming.checkIsDue(last: lastChecked, now: now(), interval: interval) {
-            await check(userInitiated: false)
-        }
+        if checkIsDue { await check(userInitiated: false) }
         guard !busy, installed == nil else { return }
         if staged != nil { await commitIfAllowed(click: nil) }
     }
 
     static let unconfirmedRetry: TimeInterval = 3600
+
+    /// An automatic check is due: daily, or hourly while a waiting copy is unconfirmed.
+    private var checkIsDue: Bool {
+        let interval: TimeInterval = staged != nil && !confirmed ? Self.unconfirmedRetry : 24 * 3600
+        return autoCheck() && UpdateTiming.checkIsDue(last: lastChecked, now: now(), interval: interval)
+    }
 
     // MARK: Windows
 
@@ -386,6 +389,14 @@ final class Updater {
             return
         }
         guard staged == s else { busy = false; return }  // discarded meanwhile (quitting, superseded)
+        if click == nil, checkIsDue {
+            // The check fell due while this copy was being verified: check first, install after.
+            busy = false
+            state = .ready(s.version)
+            await check(userInitiated: false)
+            await commitIfAllowed(click: nil)
+            return
+        }
         guard allowed(s, click: click) else {
             busy = false
             state = .ready(s.version)
