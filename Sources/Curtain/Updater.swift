@@ -20,14 +20,23 @@ protocol UpdateBackend: AnyObject {
     func relaunch() -> Bool
 }
 
+/// How an offer window was answered.
+enum OfferAnswer: Equatable, Sendable {
+    /// Install and Relaunch.
+    case install
+    /// Not Now, or Release Notes: the user's own choice not to install now.
+    case later
+    /// Closed by the curtain starting to close: no answer at all.
+    case dismissed
+}
+
 /// The update windows. Neither is modal: a modal loop would hold up the curtain's own
 /// timers and keys, so each window answers later, and `dismissAll` closes them all (an
-/// offer then counts as "Not Now") the moment the curtain starts to close. Replaced in tests.
+/// offer then answers `.dismissed`) the moment the curtain starts to close. Replaced in tests.
 @MainActor
 protocol UpdatePrompts: AnyObject {
     func inform(_ title: String, _ text: String)
-    /// True to install now.
-    func offer(_ release: ReleaseInfo, current: AppVersion?) async -> Bool
+    func offer(_ release: ReleaseInfo, current: AppVersion?) async -> OfferAnswer
     func dismissAll()
 }
 
@@ -40,8 +49,12 @@ protocol UpdatePrompts: AnyObject {
 /// Nothing visible happens while the curtain is closed, closing or opening: quitting opens
 /// the curtain, so a relaunch would light the screen and release the keyboard and mouse.
 /// - Windows appear only when `canAct()` (open, no close on its way).
-/// - An install the user asks for while the curtain is open goes ahead at once.
-/// - Any other install, automatic or held, waits for `isQuiet()`: open, and open for a minute.
+/// - An install the user asks for while the curtain is open goes ahead at once, provided the
+///   curtain hasn't closed since the click (`closeCount()` is unchanged).
+/// - Any other install, automatic or held, waits for `isQuiet()`: open, and open for a minute,
+///   with no restore record waiting.
+/// - A held click is approval for the version clicked; Not Now withdraws it, and for a day
+///   also holds back an automatic install of that version.
 /// Each install prepares in the background, then asks again, on the main actor and with
 /// nothing awaited in between, whether it may swap and relaunch. If not, the verified update
 /// stays staged and goes in at the next quiet minute.
@@ -59,9 +72,18 @@ final class Updater {
     private(set) var pending: ReleaseInfo?
     /// A newer release downloaded and verified, waiting for the curtain (or a click).
     private(set) var staged: UpdateInstaller.Staged?
-    /// The user asked for the staged update; it goes in at the next quiet minute even with
-    /// automatic installs off.
-    private(set) var approved = false
+    /// The user's click on Install: for which version, and how many times the curtain had
+    /// closed by then. It goes in straight away only if the curtain hasn't closed since;
+    /// otherwise at the next quiet minute, even with automatic installs off.
+    struct Approval: Equatable {
+        let version: AppVersion
+        let closes: Int
+    }
+    private(set) var approval: Approval?
+    var approved: Bool { approval != nil }
+    /// A version the user said Not Now to, and when: no automatic install of it for a day.
+    private(set) var declined: (version: AppVersion, at: Date)?
+    static let declineHold: TimeInterval = 24 * 3600
     /// A check, an offer or an install is running.
     private(set) var busy = false
     /// The version swapped in on disk. Once set, nothing else is checked or exchanged:
@@ -79,13 +101,15 @@ final class Updater {
     var canAct: () -> Bool
     /// `canAct`, and the curtain has been open for a minute: any other install.
     var isQuiet: () -> Bool
+    /// How many times the curtain has started to close since launch.
+    var closeCount: () -> Int
     /// The wall clock, for the daily check; tests move it.
     var now: () -> Date = Date.init
     private var timer: Timer?
 
     init(backend: UpdateBackend, prompts: UpdatePrompts, current: AppVersion?, defaults: UserDefaults = .standard,
          autoCheck: @escaping () -> Bool, autoInstall: @escaping () -> Bool,
-         canAct: @escaping () -> Bool, isQuiet: @escaping () -> Bool) {
+         canAct: @escaping () -> Bool, isQuiet: @escaping () -> Bool, closeCount: @escaping () -> Int = { 0 }) {
         self.backend = backend
         self.prompts = prompts
         self.current = current
@@ -94,17 +118,19 @@ final class Updater {
         self.autoInstall = autoInstall
         self.canAct = canAct
         self.isQuiet = isQuiet
+        self.closeCount = closeCount
         lastChecked = defaults.object(forKey: "lastUpdateCheck") as? Date
     }
 
     /// The app's own updater: GitHub, the real installer, the update windows.
     static func live(prompts: UpdatePrompts, options: @escaping () -> CurtainOptions,
-                     canAct: @escaping () -> Bool, isQuiet: @escaping () -> Bool) -> Updater {
+                     canAct: @escaping () -> Bool, isQuiet: @escaping () -> Bool,
+                     closeCount: @escaping () -> Int) -> Updater {
         let current = AppVersion(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
         return Updater(backend: LiveUpdateBackend(current: current), prompts: prompts, current: current,
                        autoCheck: { options().autoCheckUpdates },
                        autoInstall: { options().installsUpdatesAutomatically },
-                       canAct: canAct, isQuiet: isQuiet)
+                       canAct: canAct, isQuiet: isQuiet, closeCount: closeCount)
     }
 
     var statusText: String {
@@ -116,7 +142,9 @@ final class Updater {
         case .available(let v): return "Version \(v) is available\(checked)"
         case .downloading(let v): return "Downloading \(v)…"
         case .ready(let v):
-            return approved || autoInstall() ? "Version \(v) is ready and installs while the curtain is open" : "Version \(v) is ready to install"
+            let declinedThis = declined?.version == v
+            return approval?.version == v || (autoInstall() && !declinedThis)
+                ? "Version \(v) is ready and installs once the curtain has been open a minute" : "Version \(v) is ready to install"
         case .failed(let why): return "Failed: \(why)"
         case .installed(let v): return "Version \(v) is installed · quit and reopen Curtain to use it"
         }
@@ -143,7 +171,7 @@ final class Updater {
     /// waits for days can't hide a newer release.
     func tick() async {
         guard !busy, installed == nil else { return }
-        if staged != nil { await commitIfAllowed(userInitiated: false) }
+        if staged != nil { await commitIfAllowed(click: nil) }
         guard !busy, installed == nil else { return }
         if autoCheck(), UpdateTiming.checkIsDue(last: lastChecked, now: now()) {
             await check(userInitiated: false)
@@ -159,12 +187,17 @@ final class Updater {
     }
 
     /// Offers `release`, if the curtain is open. Holds `busy` while the window is up.
-    private func offer(_ release: ReleaseInfo) async -> Bool {
-        guard canAct(), !busy else { return false }
+    /// Not Now withdraws any earlier click; a window the curtain closed changes nothing.
+    private func offer(_ release: ReleaseInfo) async -> OfferAnswer {
+        guard canAct(), !busy else { return .dismissed }
         busy = true
-        let yes = await prompts.offer(release, current: current)
+        let answer = await prompts.offer(release, current: current)
         busy = false
-        return yes
+        if answer == .later {
+            approval = nil
+            declined = (release.version, now())
+        }
+        return answer
     }
 
     // MARK: Check
@@ -203,7 +236,7 @@ final class Updater {
             if s.version == release.version {
                 pending = release
                 state = .ready(s.version)
-                if userInitiated, await offer(release) { await commitIfAllowed(userInitiated: true) }
+                if userInitiated, await offer(release) == .install { await commitIfAllowed(click: closeCount()) }
                 return
             }
             // Superseded or withdrawn: the waiting copy is ours to remove, and any go-ahead was for it.
@@ -214,10 +247,10 @@ final class Updater {
             pending = release
             state = .available(release.version)
             if userInitiated {
-                if await offer(release) { await install(release, userInitiated: true) }
+                if await offer(release) == .install { await install(release, click: closeCount()) }
             } else if autoInstall() {
                 // Download and verify now; the swap waits for the curtain.
-                await install(release, userInitiated: false)
+                await install(release, click: nil)
             }
         } else {
             pending = nil
@@ -230,7 +263,7 @@ final class Updater {
     private func dropStaged() {
         if let staged { backend.discard(staged, committed: false) }
         staged = nil
-        approved = false
+        approval = nil
     }
 
     // MARK: Install
@@ -238,13 +271,16 @@ final class Updater {
     /// "Install … and Relaunch" from the menu.
     func installPending() async {
         if let installed { informRestart(installed); return }
-        if staged != nil { await commitIfAllowed(userInitiated: true); return }
+        let click = closeCount()
+        if staged != nil { await commitIfAllowed(click: click); return }
         guard let pending else { return }
-        await install(pending, userInitiated: true)
+        await install(pending, click: click)
     }
 
-    /// Downloads, verifies and stages `release`, then commits it if allowed.
-    func install(_ release: ReleaseInfo, userInitiated: Bool) async {
+    /// Downloads, verifies and stages `release`, then commits it if allowed. `click` is
+    /// `closeCount()` at the user's click, or nil for an automatic install.
+    func install(_ release: ReleaseInfo, click: Int?) async {
+        let userInitiated = click != nil
         guard !busy, staged == nil, installed == nil else { return }
         busy = true
         do {
@@ -259,14 +295,19 @@ final class Updater {
             return
         }
         busy = false
-        await commitIfAllowed(userInitiated: userInitiated)
+        await commitIfAllowed(click: click)
     }
 
-    /// Whether the staged update may go in now. The user's own click needs only the curtain
-    /// open; anything else needs a quiet minute and either automatic installs or the user's
-    /// earlier go-ahead.
-    private func allowed(userInitiated: Bool) -> Bool {
-        userInitiated ? canAct() : (approved || autoInstall()) && isQuiet()
+    /// Whether the staged `s` may go in now:
+    /// - a click in the current open period (the curtain hasn't closed since) needs only the
+    ///   curtain open;
+    /// - anything else needs a quiet minute, and either the user's click for this version or
+    ///   automatic installs (not for a version declined within the last day).
+    private func allowed(_ s: UpdateInstaller.Staged, click: Int?) -> Bool {
+        let approvedThis = approval?.version == s.version
+        if click != nil, approvedThis, approval?.closes == closeCount(), canAct() { return true }
+        let declinedThis = declined.map { $0.version == s.version && now().timeIntervalSince($0.at) < Self.declineHold } ?? false
+        return (approvedThis || (autoInstall() && !declinedThis)) && isQuiet()
     }
 
     /// Puts the staged update in, in this order:
@@ -276,11 +317,15 @@ final class Updater {
     ///    isn't waiting on, a quiet minute). Nothing slow comes after it;
     /// 4. the exchange, then the relaunch.
     /// If the final go-ahead refuses, the verified update stays staged for the next quiet
-    /// minute. A click that is refused counts as the user's go-ahead for later.
-    func commitIfAllowed(userInitiated: Bool) async {
+    /// minute. A click that is refused counts as the user's go-ahead for later, for this version.
+    func commitIfAllowed(click: Int?) async {
+        let userInitiated = click != nil
         guard let s = staged, !busy, installed == nil else { return }
-        if userInitiated { approved = true }
-        guard allowed(userInitiated: userInitiated) else { state = .ready(s.version); return }
+        if let click {
+            approval = Approval(version: s.version, closes: click)
+            declined = nil
+        }
+        guard allowed(s, click: click) else { state = .ready(s.version); return }
         busy = true
         do {
             try await backend.reverify(s)
@@ -291,8 +336,8 @@ final class Updater {
             fail(error, userInitiated: userInitiated)
             return
         }
-        guard staged == s else { busy = false; return }  // discarded meanwhile (quitting)
-        guard allowed(userInitiated: userInitiated) else {
+        guard staged == s else { busy = false; return }  // discarded meanwhile (quitting, superseded)
+        guard allowed(s, click: click) else {
             busy = false
             state = .ready(s.version)
             return
@@ -310,7 +355,7 @@ final class Updater {
         backend.discard(s, committed: true)
         staged = nil
         pending = nil
-        approved = false
+        approval = nil
         installed = s.version
         state = .installed(s.version)
         busy = false
@@ -331,7 +376,7 @@ final class Updater {
         NSLog("Curtain: update failed: %@", error.localizedDescription)
         // An install that can't happen stops trying until the next check.
         pending = nil
-        approved = false
+        approval = nil
         if userInitiated { inform("The update wasn't installed.", error.localizedDescription) }
     }
 
@@ -449,22 +494,29 @@ final class AlertPrompts: NSObject, UpdatePrompts {
         show(title, text, buttons: ["OK"]) { _ in }
     }
 
-    func offer(_ release: ReleaseInfo, current: AppVersion?) async -> Bool {
+    /// Install and Relaunch answers `.install`; Not Now and Release Notes answer `.later`.
+    func offer(_ release: ReleaseInfo, current: AppVersion?) async -> OfferAnswer {
         let answer: Int = await withCheckedContinuation { done in
             show("Curtain \(release.version) is available.",
                  "You have \(current?.description ?? "an older version"). Installing replaces this copy and reopens Curtain.",
                  buttons: ["Install and Relaunch", "Not Now", "Release Notes"]) { done.resume(returning: $0) }
         }
-        if answer == 2 {
+        switch answer {
+        case 0: return .install
+        case 2:
             // Built from the repository and the validated tag; never a URL from the feed.
             NSWorkspace.shared.open(release.page)
+            return .later
+        case Self.dismissedAnswer: return .dismissed
+        default: return .later
         }
-        return answer == 0
     }
 
-    /// Closes every update window; an open offer answers "Not Now".
+    private static let dismissedAnswer = -1
+
+    /// Closes every update window; an open offer answers `.dismissed`, which is no answer.
     func dismissAll() {
-        for (key, s) in shown { close(key, s, answer: 1) }
+        for (key, s) in shown { close(key, s, answer: Self.dismissedAnswer) }
     }
 
     private func show(_ title: String, _ text: String, buttons: [String], answer: @escaping (Int) -> Void) {

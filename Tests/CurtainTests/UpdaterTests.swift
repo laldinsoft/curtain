@@ -81,32 +81,45 @@ final class FakePrompts: UpdatePrompts {
     var holdOffer = false
     var informed: [String] = []
     var offers = 0
-    private(set) var offerHold: CheckedContinuation<Bool, Never>?
+    private(set) var offerHold: CheckedContinuation<OfferAnswer, Never>?
 
     func inform(_ title: String, _ text: String) { informed.append(title) }
-    func offer(_ release: ReleaseInfo, current: AppVersion?) async -> Bool {
+    func offer(_ release: ReleaseInfo, current: AppVersion?) async -> OfferAnswer {
         offers += 1
         if holdOffer { return await withCheckedContinuation { offerHold = $0 } }
-        return accepts
+        return accepts ? .install : .later
     }
-    func dismissAll() { answer(false) }
-    func answer(_ yes: Bool) { let c = offerHold; offerHold = nil; c?.resume(returning: yes) }
+    func dismissAll() { answer(.dismissed) }
+    func answer(_ a: OfferAnswer) { let c = offerHold; offerHold = nil; c?.resume(returning: a) }
 }
 
 /// The curtain as the updater sees it: a phase, a close on its way, and how long it has been open.
 @MainActor
 final class FakeCurtain {
-    var machine = CurtainMachine()
+    private(set) var machine = CurtainMachine()
     var closePending = false
     var openSince: TimeInterval = 0
     var now: TimeInterval = 1000
+    /// As the app counts them: each time the curtain starts to close.
+    private(set) var closes = 0
+    var restoreRecordExists = false
 
     var canAct: Bool { UpdateTiming.mayAct(phase: machine.phase, closePending: closePending) }
-    var isQuiet: Bool { UpdateTiming.isQuiet(phase: machine.phase, closePending: closePending, openSince: openSince, now: now) }
+    var isQuiet: Bool {
+        UpdateTiming.isQuiet(phase: machine.phase, closePending: closePending, openSince: openSince, now: now,
+                             restoreRecordExists: restoreRecordExists)
+    }
 
-    func close() { _ = machine.handle(.closeRequested); _ = machine.handle(.fadeFinished) }
+    /// One event, with the app's bookkeeping: a close counts; finishing opening restarts the minute.
+    func handle(_ event: CurtainEvent) {
+        let before = machine.phase
+        _ = machine.handle(event)
+        if machine.phase == .closing, before != .closing { closes += 1 }
+        if machine.phase == .open, before != .open { openSince = now }
+    }
+    func close() { handle(.closeRequested); handle(.fadeFinished) }
     /// Esc, and the fade back in; the clock starts again.
-    func open() { _ = machine.handle(.wakeRequested); _ = machine.handle(.fadeFinished); openSince = now }
+    func open() { handle(.wakeRequested); handle(.fadeFinished) }
     func wait(_ seconds: TimeInterval) { now += seconds }
 }
 
@@ -131,7 +144,8 @@ final class UpdaterTests: XCTestCase {
     private func makeUpdater() -> Updater {
         Updater(backend: backend, prompts: prompts, current: AppVersion("0.3.0"), defaults: UserDefaults(suiteName: suite)!,
                 autoCheck: { true }, autoInstall: { [unowned self] in self.autoInstall },
-                canAct: { [unowned self] in self.curtain.canAct }, isQuiet: { [unowned self] in self.curtain.isQuiet })
+                canAct: { [unowned self] in self.curtain.canAct }, isQuiet: { [unowned self] in self.curtain.isQuiet },
+                closeCount: { [unowned self] in self.curtain.closes })
     }
 
     /// Lets suspended tasks run until `condition` holds.
@@ -171,17 +185,16 @@ final class UpdaterTests: XCTestCase {
     func testNoInstallWhileClosingOrOpening() async {
         let u = makeUpdater()
         curtain.wait(120)
-        _ = curtain.machine.handle(.closeRequested)  // fading to black
+        curtain.handle(.closeRequested)  // fading to black
         await u.check(userInitiated: false)
         XCTAssertEqual(backend.commits, 0)
-        _ = curtain.machine.handle(.fadeFinished)
-        _ = curtain.machine.handle(.wakeRequested)   // Esc: fading back in
+        curtain.handle(.fadeFinished)
+        curtain.handle(.wakeRequested)   // Esc: fading back in
         XCTAssertEqual(curtain.machine.phase, .opening)
         curtain.wait(120)
         await u.tick()
         XCTAssertEqual(backend.commits, 0, "opening is not open")
-        _ = curtain.machine.handle(.fadeFinished)
-        curtain.openSince = curtain.now
+        curtain.handle(.fadeFinished)
         curtain.wait(60)
         await u.tick()
         XCTAssertEqual(backend.commits, 1)
@@ -673,28 +686,31 @@ final class AlertPromptsTests: XCTestCase {
         XCTAssertFalse(presented[0].isVisible, "the test never shows it")
         let install = try XCTUnwrap(button("Install and Relaunch", in: presented[0]))
         install.performClick(nil)
-        let yes = await answer.value
-        XCTAssertTrue(yes)
+        let got = await answer.value
+        XCTAssertEqual(got, .install)
         XCTAssertTrue(prompts.windows.isEmpty)
     }
 
-    func testNotNowAnswersNo() async throws {
+    func testNotNowAnswersLater() async throws {
         let answer = Task { await prompts.offer(release, current: AppVersion("0.3.0")) }
         await until { presented.count == 1 }
-        try XCTUnwrap(button("Not Now", in: presented[0])).performClick(nil)
-        let yes = await answer.value
-        XCTAssertFalse(yes)
+        let notNow = try XCTUnwrap(button("Not Now", in: presented[0]))
+        XCTAssertEqual(notNow.keyEquivalent, "\u{1b}", "Esc is Not Now")
+        notNow.performClick(nil)
+        let got = await answer.value
+        XCTAssertEqual(got, .later)
     }
 
-    /// What happens as the curtain starts to close: every update window goes, and an offer is "Not Now".
-    func testDismissAllClosesEveryWindowAndAnswersNo() async {
+    /// What happens as the curtain starts to close: every update window goes, and an offer
+    /// answers `.dismissed`, which isn't a Not Now.
+    func testDismissAllClosesEveryWindowWithoutAnAnswer() async {
         prompts.inform("Curtain is up to date.", "x")
         let answer = Task { await prompts.offer(release, current: AppVersion("0.3.0")) }
         await until { presented.count == 2 }
         XCTAssertEqual(prompts.windows.count, 2)
         prompts.dismissAll()
-        let yes = await answer.value
-        XCTAssertFalse(yes)
+        let got = await answer.value
+        XCTAssertEqual(got, .dismissed)
         XCTAssertTrue(prompts.windows.isEmpty)
     }
 

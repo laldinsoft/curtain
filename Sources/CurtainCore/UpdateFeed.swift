@@ -150,12 +150,13 @@ public enum UpdateTiming {
         phase == .open && !closePending
     }
 
-    /// An automatic or held install: `mayAct`, and the curtain has been open for at least
-    /// `settle` seconds. Times are seconds of a monotonic clock (system uptime), so a
-    /// change of the wall clock can't shorten the wait.
+    /// An automatic or held install: `mayAct`, the curtain has been open for at least
+    /// `settle` seconds, and no brightness restore record is left on disk (a restarted copy
+    /// would put those old levels back at launch). Times are seconds of a monotonic clock
+    /// (system uptime), so a change of the wall clock can't shorten the wait.
     public static func isQuiet(phase: CurtainPhase, closePending: Bool, openSince: TimeInterval, now: TimeInterval,
-                               settle: TimeInterval = settle) -> Bool {
-        mayAct(phase: phase, closePending: closePending) && now - openSince >= settle
+                               restoreRecordExists: Bool = false, settle: TimeInterval = settle) -> Bool {
+        mayAct(phase: phase, closePending: closePending) && now - openSince >= settle && !restoreRecordExists
     }
 
     /// Whether a check is due: none yet, or the last was at least `interval` ago (or in

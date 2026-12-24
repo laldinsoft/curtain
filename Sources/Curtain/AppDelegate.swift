@@ -15,6 +15,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var closePending = false
     /// When the curtain last finished opening (or the app started), in seconds of system uptime.
     private var openSince = ProcessInfo.processInfo.systemUptime
+    /// How many times the curtain has started to close since launch.
+    private var closes = 0
+    /// The controller's brightness restore record; read only, to hold back automatic restarts.
+    private let restoreRecord = RestoreStore.standard().url
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
@@ -37,6 +41,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if phase == .open {
                 openSince = ProcessInfo.processInfo.systemUptime
             } else {
+                // Each close starts a new period: an earlier click on Install then waits a full minute.
+                if phase == .closing { closes += 1 }
                 // Closing, closed or opening: no update window stays up behind the curtain.
                 updatePrompts.dismissAll()
             }
@@ -46,8 +52,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             canAct: { [unowned self] in UpdateTiming.mayAct(phase: curtain.phase, closePending: closePending) },
             isQuiet: { [unowned self] in
                 UpdateTiming.isQuiet(phase: curtain.phase, closePending: closePending, openSince: openSince,
-                                     now: ProcessInfo.processInfo.systemUptime)
-            })
+                                     now: ProcessInfo.processInfo.systemUptime,
+                                     restoreRecordExists: FileManager.default.fileExists(atPath: restoreRecord.path))
+            },
+            closeCount: { [unowned self] in closes })
         self.updater = updater
 
         let menu = MenuBarController(shortcut: shortcut)
