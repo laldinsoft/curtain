@@ -390,6 +390,51 @@ final class HeldInstallTests: XCTestCase {
         XCTAssertEqual(r.b.commits, 1, "still the latest: installed after the check")
     }
 
+    /// QA round 3: with automatic installs off, an offer, then a failed check, then a click on
+    /// the shown version, then the curtain closes during the final check. The click is now
+    /// held, and a held click waits for a check that succeeds, although the copy downloaded
+    /// after the failure.
+    func testAHeldClickAfterAFailedCheckWaitsForASuccessfulCheck() async {
+        struct Down: Error {}
+        let r = Rig()
+        defer { r.clean() }
+        await r.u.check(userInitiated: false)        // finds 0.4.0, nothing downloaded
+        XCTAssertNotNil(r.u.pending)
+        r.b.fetchError = Down()
+        r.clock += 24 * 3600
+        await r.u.tick()                              // the daily check fails
+        XCTAssertFalse(r.u.confirmed)
+        r.b.holdReverify = true
+        let click = Task { await r.u.installPending(shown: AppVersion("0.4.0")) }
+        for _ in 0..<1000 where r.b.reverifyHold == nil { await Task.yield() }
+        r.c.close()
+        r.b.holdReverify = false
+        r.b.resumeReverify()
+        await click.value
+        XCTAssertNotNil(r.u.staged)
+        XCTAssertTrue(r.u.approved)
+        XCTAssertFalse(r.u.confirmed, "downloading isn't a successful check")
+        r.c.open(); r.c.wait(60)
+        await r.u.tick()
+        XCTAssertEqual(r.b.commits, 0, "held, and the last check failed")
+        r.b.fetchError = nil
+        r.clock += 3600
+        await r.u.tick()                              // the hourly retry succeeds
+        XCTAssertEqual(r.b.commits, 1)
+    }
+
+    func testAnImmediateClickAfterAFailedCheckStillGoesIn() async {
+        struct Down: Error {}
+        let r = Rig()
+        defer { r.clean() }
+        await r.u.check(userInitiated: false)
+        r.b.fetchError = Down()
+        r.clock += 24 * 3600
+        await r.u.tick()
+        await r.u.installPending(shown: AppVersion("0.4.0"))
+        XCTAssertEqual(r.b.commits, 1, "the user's own click, curtain open throughout")
+    }
+
     // MARK: QA's other probes, kept
 
     func testFailuresBehindTheCurtainShowNothing() async {

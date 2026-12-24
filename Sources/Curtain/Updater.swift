@@ -76,8 +76,9 @@ final class Updater {
     private(set) var pending: ReleaseInfo?
     /// A newer release downloaded and verified, waiting for the curtain (or a click).
     private(set) var staged: UpdateInstaller.Staged?
-    /// The last check succeeded and found the staged version still the latest. False after a
-    /// failed check: the waiting copy then goes in only on a fresh click.
+    /// The last check succeeded (a waiting copy is then always that check's release). False
+    /// after a failed check, whatever is downloaded later: a waiting copy then goes in only on
+    /// a fresh click, until a check succeeds.
     private(set) var confirmed = false
     /// The user's click on Install: for which version, and how many times the curtain had
     /// closed by then. It goes in straight away only if the curtain hasn't closed since;
@@ -269,6 +270,8 @@ final class Updater {
         do {
             release = try await backend.fetchRelease()
             lastChecked = now()
+            // The last check succeeded; a waiting copy that isn't this release is dropped below.
+            confirmed = true
         } catch {
             if !userInitiated { lastChecked = now() }  // don't retry a failing feed every minute
             busy = false
@@ -284,7 +287,6 @@ final class Updater {
         if let s = staged {
             if s.version == release.version {
                 pending = release
-                confirmed = true
                 state = .ready(s.version)
                 if userInitiated, await offer(release) == .install { await commitIfAllowed(click: closeCount()) }
                 return
@@ -345,7 +347,6 @@ final class Updater {
             state = .downloading(release.version)
             let s = try await backend.prepare(release, current: current)
             staged = s
-            confirmed = true  // staged from the release a check has just confirmed
             state = .ready(s.version)
         } catch {
             busy = false
