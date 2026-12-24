@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- **Curtain updates itself.** It checks its latest GitHub release about 30 seconds after
+  it starts and about once a day while it runs. It installs a new version only if the
+  checksum matches, the new version is signed by Laldinsoft and notarized by Apple, and the
+  copy that is running is still where it was. It then swaps the new version in, in one
+  step, moves the old copy to the Trash and reopens. **Check for Updates…**,
+  **Check Automatically** and **Install Automatically** are in the menu under **Updates**.
+- An update can download behind the curtain, but it never installs, restarts Curtain or
+  shows a window while the curtain is closed, closing or opening. An automatic install
+  waits until the curtain has been open for a minute. So does one you clicked if the
+  curtain closed before it went in. **Not Now** cancels an earlier click and holds back
+  automatic installs of that version for a day.
+- Curtain now goes online for updates, and only for them. It reads the repository's
+  latest release on GitHub and, with **Install Automatically** on, downloads a new version
+  from there. **Check Automatically** turns the checks off.
+- This version has to be installed by hand once; after that it updates itself.
+- CI and releases now build on GitHub's macOS 26 runner, and CI checks the app still
+  has both its Apple Silicon and Intel parts.
+
 ## 0.3.0 — 2026-10-03
 
 - The first release built, signed, notarized and published by GitHub Actions

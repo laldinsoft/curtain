@@ -11,8 +11,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let awake = NSMenuItem(title: "Keep Mac Awake", action: nil, keyEquivalent: "")
     private let software = NSMenuItem(title: "Let Apps and Agents Type and Click", action: nil, keyEquivalent: "")
     private let login = NSMenuItem(title: "Launch at Login", action: nil, keyEquivalent: "")
+    private let autoCheck = NSMenuItem(title: "Check Automatically", action: nil, keyEquivalent: "")
+    private let autoInstall = NSMenuItem(title: "Install Automatically", action: nil, keyEquivalent: "")
+    private let updateStatus = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let installUpdate = NSMenuItem(title: "Install Update", action: nil, keyEquivalent: "")
     var onClose: (() -> Void)?
     var onToggleOption: ((CurtainOptions.Key) -> Void)?
+    var onCheckForUpdates: (() -> Void)?
+    /// Called with the version the item showed when it was chosen.
+    var onInstallUpdate: ((AppVersion?) -> Void)?
     var onToggleLogin: (() -> Void)?
     var onSoftwareInput: (() -> Void)?
     var onAbout: (() -> Void)?
@@ -53,6 +60,31 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         software.indentationLevel = 1
         menu.addItem(software)
         menu.addItem(.separator())
+        let updates = NSMenuItem(title: "Updates", action: nil, keyEquivalent: "")
+        updates.isEnabled = false
+        menu.addItem(updates)
+        for (entry, key) in [(autoCheck, CurtainOptions.Key.autoCheckUpdates), (autoInstall, .autoInstallUpdates)] {
+            entry.target = self
+            entry.action = #selector(toggleOption(_:))
+            entry.representedObject = key.rawValue
+            entry.indentationLevel = 1
+            menu.addItem(entry)
+        }
+        autoCheck.toolTip = "Reads Curtain's releases on GitHub at launch and once a day. Nothing is sent beyond an ordinary web request."
+        autoInstall.toolTip = "Installs a new version only while the curtain is open, then Curtain reopens by itself."
+        updateStatus.isEnabled = false
+        updateStatus.indentationLevel = 1
+        menu.addItem(updateStatus)
+        let check = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        check.target = self
+        check.indentationLevel = 1
+        menu.addItem(check)
+        installUpdate.target = self
+        installUpdate.action = #selector(installUpdateNow(_:))
+        installUpdate.indentationLevel = 1
+        installUpdate.isHidden = true
+        menu.addItem(installUpdate)
+        menu.addItem(.separator())
         login.target = self
         login.action = #selector(toggleLogin)
         menu.addItem(login)
@@ -80,6 +112,22 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         dim.toolTip = displayAvailable ? "Takes the display's brightness to zero as well as covering it in black."
                                        : "This display's brightness can't be changed; the curtain is still black."
         awake.state = options.keepAwake ? .on : .off
+        autoCheck.state = options.autoCheckUpdates ? .on : .off
+        autoInstall.state = options.installsUpdatesAutomatically ? .on : .off
+        autoInstall.isEnabled = options.autoCheckUpdates
+    }
+
+    /// `install` is the version waiting to go in, if any.
+    func updateUpdates(status: String, install: AppVersion?, busy: Bool) {
+        updateStatus.title = status
+        installUpdate.representedObject = install?.description
+        if let install {
+            installUpdate.title = "Install \(install) and Relaunch"
+            installUpdate.isHidden = false
+            installUpdate.isEnabled = !busy
+        } else {
+            installUpdate.isHidden = true
+        }
     }
 
     func updateSoftwareInput(allowed: Bool) {
@@ -105,6 +153,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func toggleOption(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let key = CurtainOptions.Key(rawValue: raw) else { return }
         onToggleOption?(key)
+    }
+    @objc private func checkForUpdates() { onCheckForUpdates?() }
+    @objc private func installUpdateNow(_ sender: NSMenuItem) {
+        onInstallUpdate?((sender.representedObject as? String).flatMap(AppVersion.init))
     }
     @objc private func toggleLogin() { onToggleLogin?() }
     @objc private func softwareInput() { onSoftwareInput?() }
