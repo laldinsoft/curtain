@@ -49,7 +49,7 @@ move it to the Trash.
 
 ### Updates
 
-From the release after 0.3.0, Curtain updates itself. It checks this repository's latest
+From 0.4.0, Curtain updates itself. It checks this repository's latest
 release about 30 seconds after it starts and then about once a day while it runs (a Mac that
 is asleep, or a copy with checking off, doesn't check). A new version goes in only if its
 checksum matches, it is signed by Laldinsoft and notarized by Apple, and it is newer than the

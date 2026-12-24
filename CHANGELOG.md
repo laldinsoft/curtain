@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-24
 
+- **Install this version by hand, once.** Curtain 0.3.0 and earlier can't update
+  themselves: download 0.4.0, quit Curtain, and replace the app in Applications. From
+  then on it updates itself.
 - **Curtain updates itself.** It checks its latest GitHub release about 30 seconds after
   it starts and about once a day while it runs. It installs a new version only if the
   checksum matches, the new version is signed by Laldinsoft and notarized by Apple, and the
@@ -14,11 +17,11 @@
   curtain closed before it went in. **Not Now** cancels an earlier click and holds back
   automatic installs of that version for a day.
 - Curtain now goes online for updates, and only for them. It reads the repository's
-  latest release on GitHub and, with **Install Automatically** on, downloads a new version
-  from there. **Check Automatically** turns the checks off.
-- This version has to be installed by hand once; after that it updates itself.
-- CI and releases now build on GitHub's macOS 26 runner, and CI checks the app still
-  has both its Apple Silicon and Intel parts.
+  latest release on GitHub, and downloads a new version from there when
+  **Install Automatically** is on or you choose to install it. **Check Automatically**
+  turns the checks off.
+- Still for macOS 14 or later, on Apple Silicon and Intel. Releases are now built on
+  GitHub's macOS 26 runner.
 
 ## 0.3.0 — 2026-10-03
 
