@@ -63,7 +63,11 @@ final class FakeBackend: UpdateBackend {
 
     func discard(_ staged: UpdateInstaller.Staged, committed: Bool) { discards.append(committed) }
     func checkReplaceable() throws {}
-    func relaunch() { relaunches += 1 }
+    /// False stands for a relaunch helper that couldn't start.
+    var relaunchWorks = true
+    func relaunch() -> Bool { relaunches += 1; return relaunchWorks }
+    /// What the feed says from now on.
+    func publish(_ version: String) { release = FakeBackend(version: version).release }
 
     func resumeFetch() { let c = fetchHold; fetchHold = nil; c?.resume() }
     func resumePrepare() { let c = prepareHold; prepareHold = nil; c?.resume() }
@@ -452,7 +456,7 @@ final class UpdaterTests: XCTestCase {
             func swap(_ staged: UpdateInstaller.Staged) throws {}
             func discard(_ staged: UpdateInstaller.Staged, committed: Bool) {}
             func checkReplaceable() throws {}
-            func relaunch() {}
+            func relaunch() -> Bool { true }
         }
         let failing = Failing()
         let u = Updater(backend: failing, prompts: prompts, current: AppVersion("0.3.0"), defaults: UserDefaults(suiteName: suite)!,
@@ -461,6 +465,176 @@ final class UpdaterTests: XCTestCase {
         await u.tick()
         await u.tick()
         XCTAssertEqual(failing.fetches, 1)
+    }
+
+    // MARK: QA round 1, generic updater findings
+
+    /// P2 4: a declined 0.4.0 stays in memory; the next automatic check fails. Nothing is installed.
+    func testAFailedCheckNeverInstallsAnEarlierOffer() async {
+        struct Down: Error {}
+        final class Flaky: UpdateBackend {
+            let inner: FakeBackend
+            var broken = false
+            init(_ inner: FakeBackend) { self.inner = inner }
+            func fetchRelease() async throws -> ReleaseInfo { if broken { throw Down() }; return try await inner.fetchRelease() }
+            func prepare(_ r: ReleaseInfo, current: AppVersion?) async throws -> UpdateInstaller.Staged { try await inner.prepare(r, current: current) }
+            func reverify(_ s: UpdateInstaller.Staged) async throws { try await inner.reverify(s) }
+            func swap(_ s: UpdateInstaller.Staged) throws { try inner.swap(s) }
+            func discard(_ s: UpdateInstaller.Staged, committed: Bool) { inner.discard(s, committed: committed) }
+            func checkReplaceable() throws {}
+            func relaunch() -> Bool { inner.relaunch() }
+        }
+        curtain.wait(120)
+        let flaky = Flaky(backend)
+        prompts.accepts = false
+        let u = Updater(backend: flaky, prompts: prompts, current: AppVersion("0.3.0"), defaults: UserDefaults(suiteName: suite)!,
+                        autoCheck: { true }, autoInstall: { true },
+                        canAct: { [unowned self] in curtain.canAct }, isQuiet: { [unowned self] in curtain.isQuiet })
+        await u.check(userInitiated: true)
+        XCTAssertNotNil(u.pending)
+        flaky.broken = true
+        await u.check(userInitiated: false)
+        XCTAssertEqual(backend.prepares, 0)
+        XCTAssertEqual(backend.commits, 0)
+        XCTAssertEqual(backend.relaunches, 0)
+        if case .failed = u.state {} else { XCTFail("\(u.state)") }
+    }
+
+    /// P2 5: a copy waiting (automatic installs switched off during the final check) doesn't stop
+    /// checks. An asked-for check finds 0.5.0, drops the waiting 0.4.0 and offers 0.5.0.
+    func testAWaitingCopyIsReplacedByANewerRelease() async {
+        curtain.wait(120)
+        let u = makeUpdater()
+        backend.holdReverify = true
+        let check = Task { await u.check(userInitiated: false) }
+        await until { backend.reverifyHold != nil }
+        autoInstall = false
+        backend.holdReverify = false
+        backend.resumeReverify()
+        await check.value
+        XCTAssertEqual(backend.commits, 0)
+        XCTAssertEqual(u.staged?.version, AppVersion("0.4.0"))
+
+        backend.publish("0.5.0")
+        prompts.accepts = false
+        await u.check(userInitiated: true)
+        XCTAssertEqual(backend.fetches, 2, "the feed was read again")
+        XCTAssertEqual(backend.discards, [false], "the superseded copy was dropped")
+        XCTAssertNil(u.staged)
+        XCTAssertEqual(u.pending?.version, AppVersion("0.5.0"))
+        XCTAssertEqual(prompts.offers, 1, "0.5.0 was offered")
+
+        prompts.accepts = true
+        await u.installPending()
+        XCTAssertEqual(backend.prepares, 2)
+        XCTAssertEqual(backend.commits, 1)
+    }
+
+    /// A copy held by a closed curtain for more than a day: the daily check still runs, and
+    /// with automatic installs on, the newer release replaces the waiting one.
+    func testADueCheckRunsWhileACopyWaits() async {
+        var clock = Date(timeIntervalSince1970: 1_800_000_000)
+        let u = makeUpdater()
+        u.now = { clock }
+        curtain.close()
+        await u.check(userInitiated: false)
+        XCTAssertEqual(u.staged?.version, AppVersion("0.4.0"))
+        backend.publish("0.5.0")
+        clock += 3600
+        await u.tick()
+        XCTAssertEqual(backend.fetches, 1, "not due yet")
+        clock += 24 * 3600
+        await u.tick()
+        XCTAssertEqual(backend.fetches, 2, "due: read again although a copy waits")
+        XCTAssertEqual(backend.discards, [false], "0.4.0 dropped")
+        XCTAssertEqual(u.staged?.version, AppVersion("0.5.0"), "0.5.0 downloaded in its place")
+        XCTAssertEqual(backend.commits, 0, "still closed")
+        curtain.open()
+        curtain.wait(60)
+        await u.tick()
+        XCTAssertEqual(backend.commits, 1)
+    }
+
+    func testAWithdrawnReleaseDropsTheWaitingCopy() async {
+        let u = makeUpdater()
+        curtain.close()
+        await u.check(userInitiated: false)
+        XCTAssertNotNil(u.staged)
+        backend.publish("0.3.0")  // 0.4.0 was pulled; the latest is what is running
+        curtain.open()
+        await u.check(userInitiated: true)
+        XCTAssertNil(u.staged)
+        XCTAssertNil(u.pending)
+        XCTAssertEqual(backend.discards, [false])
+        XCTAssertEqual(u.state, .upToDate)
+        curtain.wait(120)
+        await u.tick()
+        XCTAssertEqual(backend.commits, 0)
+    }
+
+    /// P3 7: the copy is swapped but the helper that reopens it couldn't start. The updater says
+    /// so, isn't left busy, and never exchanges again.
+    func testARelaunchThatCannotStartSaysSoAndExchangesNothingMore() async {
+        backend.relaunchWorks = false
+        autoInstall = false
+        let u = makeUpdater()
+        await u.check(userInitiated: true)
+        XCTAssertEqual(backend.commits, 1)
+        XCTAssertEqual(backend.relaunches, 1)
+        XCTAssertFalse(u.busy)
+        XCTAssertNil(u.pending)
+        XCTAssertNil(u.staged)
+        XCTAssertEqual(u.state, .installed(AppVersion("0.4.0")!))
+        XCTAssertEqual(prompts.informed, ["Curtain 0.4.0 is installed."])
+
+        backend.publish("0.5.0")
+        await u.check(userInitiated: true)
+        await u.installPending()
+        curtain.wait(3600)
+        await u.tick()
+        XCTAssertEqual(backend.fetches, 1, "no more checks: this process is the old copy")
+        XCTAssertEqual(backend.commits, 1, "no second exchange")
+        XCTAssertEqual(prompts.informed, ["Curtain 0.4.0 is installed.", "Curtain 0.4.0 is installed.", "Curtain 0.4.0 is installed."])
+    }
+
+    // MARK: Trading Clock's tests, restored
+
+    func testSwitchingOffDuringCommitTimeVerificationKeepsItStaged() async {
+        let u = makeUpdater()
+        curtain.close()
+        await u.check(userInitiated: false)
+        curtain.open()
+        curtain.wait(60)
+        backend.holdReverify = true
+        let tick = Task { await u.tick() }
+        await until { backend.reverifyHold != nil }
+        autoInstall = false
+        backend.resumeReverify()
+        await tick.value
+        XCTAssertEqual(backend.commits, 0)
+        XCTAssertNotNil(u.staged)
+    }
+
+    /// No launch-time sweep: given a path recorded under the old key and a folder with the
+    /// download prefix, the real updater's `start()`, `tick()` and `discardStaged()` delete neither.
+    func testStartDeletesNothing() async throws {
+        let fm = FileManager.default
+        let recorded = fm.temporaryDirectory.appendingPathComponent("QA-recorded-\(UUID().uuidString)", isDirectory: true)
+        let prefixed = fm.temporaryDirectory.appendingPathComponent("\(UpdateInstaller.workPrefix)QA-\(UUID().uuidString)", isDirectory: true)
+        for d in [recorded, prefixed] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+            try Data("keep".utf8).write(to: d.appendingPathComponent("marker"))
+        }
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.set(recorded.path, forKey: "updateStagingFolder")
+        defer { try? fm.removeItem(at: recorded); try? fm.removeItem(at: prefixed) }
+        let u = Updater(backend: LiveUpdateBackend(current: AppVersion("0.3.0")), prompts: prompts, current: AppVersion("0.3.0"),
+                        defaults: defaults, autoCheck: { false }, autoInstall: { false }, canAct: { false }, isQuiet: { false })
+        u.start()
+        await u.tick()
+        u.discardStaged()
+        XCTAssertTrue(fm.fileExists(atPath: recorded.appendingPathComponent("marker").path))
+        XCTAssertTrue(fm.fileExists(atPath: prefixed.appendingPathComponent("marker").path))
     }
 }
 

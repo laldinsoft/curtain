@@ -16,7 +16,8 @@ protocol UpdateBackend: AnyObject {
     func swap(_ staged: UpdateInstaller.Staged) throws
     func discard(_ staged: UpdateInstaller.Staged, committed: Bool)
     func checkReplaceable() throws
-    func relaunch()
+    /// Starts the new copy and quits. False if it couldn't, leaving this process running.
+    func relaunch() -> Bool
 }
 
 /// The update windows. Neither is modal: a modal loop would hold up the curtain's own
@@ -48,6 +49,8 @@ protocol UpdatePrompts: AnyObject {
 final class Updater {
     enum State: Equatable {
         case idle, checking, upToDate, available(AppVersion), downloading(AppVersion), ready(AppVersion), failed(String)
+        /// Swapped in; this process is still the old copy until it restarts.
+        case installed(AppVersion)
     }
 
     private(set) var state: State = .idle
@@ -61,6 +64,9 @@ final class Updater {
     private(set) var approved = false
     /// A check, an offer or an install is running.
     private(set) var busy = false
+    /// The version swapped in on disk. Once set, nothing else is checked or exchanged:
+    /// the app is relaunching, or must be reopened by hand.
+    private(set) var installed: AppVersion?
 
     let current: AppVersion?
     private let defaults: UserDefaults
@@ -73,6 +79,8 @@ final class Updater {
     var canAct: () -> Bool
     /// `canAct`, and the curtain has been open for a minute: any other install.
     var isQuiet: () -> Bool
+    /// The wall clock, for the daily check; tests move it.
+    var now: () -> Date = Date.init
     private var timer: Timer?
 
     init(backend: UpdateBackend, prompts: UpdatePrompts, current: AppVersion?, defaults: UserDefaults = .standard,
@@ -110,6 +118,7 @@ final class Updater {
         case .ready(let v):
             return approved || autoInstall() ? "Version \(v) is ready and installs while the curtain is open" : "Version \(v) is ready to install"
         case .failed(let why): return "Failed: \(why)"
+        case .installed(let v): return "Version \(v) is installed · quit and reopen Curtain to use it"
         }
     }
 
@@ -130,11 +139,13 @@ final class Updater {
         }
     }
 
+    /// A waiting copy goes in if it may; either way a due check still runs, so a copy that
+    /// waits for days can't hide a newer release.
     func tick() async {
-        guard !busy else { return }
-        if staged != nil {
-            await commitIfAllowed(userInitiated: false)
-        } else if autoCheck(), UpdateTiming.checkIsDue(last: lastChecked, now: Date()) {
+        guard !busy, installed == nil else { return }
+        if staged != nil { await commitIfAllowed(userInitiated: false) }
+        guard !busy, installed == nil else { return }
+        if autoCheck(), UpdateTiming.checkIsDue(last: lastChecked, now: now()) {
             await check(userInitiated: false)
         }
     }
@@ -159,12 +170,13 @@ final class Updater {
     // MARK: Check
 
     /// "Check for Updates…" passes `userInitiated` and gets an answer either way.
+    ///
+    /// The feed is read even when a copy is already waiting: if the latest release is that
+    /// copy, it is offered again; if it is newer (superseded) or no longer the latest
+    /// (withdrawn), the waiting copy is discarded and the latest release takes its place.
     func check(userInitiated: Bool) async {
-        if staged != nil {
-            // Already downloaded and verified: offer it rather than fetch again.
-            if userInitiated, let release = pending, await offer(release) {
-                await commitIfAllowed(userInitiated: true)
-            }
+        if let installed {
+            if userInitiated { informRestart(installed) }
             return
         }
         guard !busy else {
@@ -173,38 +185,59 @@ final class Updater {
         }
         busy = true
         state = .checking
-        var offerNow: ReleaseInfo?
+        let release: ReleaseInfo
         do {
-            let release = try await backend.fetchRelease()
-            lastChecked = Date()
-            if let current, release.version > current {
-                pending = release
-                state = .available(release.version)
-                if userInitiated { offerNow = release }
-            } else {
-                pending = nil
-                state = .upToDate
-                if userInitiated { inform("Curtain is up to date.", "You have \(current?.description ?? "this version"), and there is no newer release.") }
-            }
+            release = try await backend.fetchRelease()
+            lastChecked = now()
         } catch {
-            if !userInitiated { lastChecked = Date() }  // don't retry a failing feed every minute
+            if !userInitiated { lastChecked = now() }  // don't retry a failing feed every minute
+            busy = false
             state = .failed(error.localizedDescription)
             if userInitiated { inform("Couldn't check for updates.", error.localizedDescription) }
+            // Nothing from an earlier check is installed on the strength of a failed one.
+            return
         }
         busy = false
 
-        if let release = offerNow {
-            if await offer(release) { await install(release, userInitiated: true) }
-        } else if let release = pending, !userInitiated, autoInstall() {
-            // Download and verify now; the swap waits for the curtain.
-            await install(release, userInitiated: false)
+        if let s = staged {
+            if s.version == release.version {
+                pending = release
+                state = .ready(s.version)
+                if userInitiated, await offer(release) { await commitIfAllowed(userInitiated: true) }
+                return
+            }
+            // Superseded or withdrawn: the waiting copy is ours to remove, and any go-ahead was for it.
+            dropStaged()
         }
+
+        if let current, release.version > current {
+            pending = release
+            state = .available(release.version)
+            if userInitiated {
+                if await offer(release) { await install(release, userInitiated: true) }
+            } else if autoInstall() {
+                // Download and verify now; the swap waits for the curtain.
+                await install(release, userInitiated: false)
+            }
+        } else {
+            pending = nil
+            state = .upToDate
+            if userInitiated { inform("Curtain is up to date.", "You have \(current?.description ?? "this version"), and there is no newer release.") }
+        }
+    }
+
+    /// Removes the waiting copy (only our own staging; see `UpdateInstaller.discard`).
+    private func dropStaged() {
+        if let staged { backend.discard(staged, committed: false) }
+        staged = nil
+        approved = false
     }
 
     // MARK: Install
 
     /// "Install … and Relaunch" from the menu.
     func installPending() async {
+        if let installed { informRestart(installed); return }
         if staged != nil { await commitIfAllowed(userInitiated: true); return }
         guard let pending else { return }
         await install(pending, userInitiated: true)
@@ -212,7 +245,7 @@ final class Updater {
 
     /// Downloads, verifies and stages `release`, then commits it if allowed.
     func install(_ release: ReleaseInfo, userInitiated: Bool) async {
-        guard !busy, staged == nil else { return }
+        guard !busy, staged == nil, installed == nil else { return }
         busy = true
         do {
             try backend.checkReplaceable()
@@ -245,7 +278,7 @@ final class Updater {
     /// If the final go-ahead refuses, the verified update stays staged for the next quiet
     /// minute. A click that is refused counts as the user's go-ahead for later.
     func commitIfAllowed(userInitiated: Bool) async {
-        guard let s = staged, !busy else { return }
+        guard let s = staged, !busy, installed == nil else { return }
         if userInitiated { approved = true }
         guard allowed(userInitiated: userInitiated) else { state = .ready(s.version); return }
         busy = true
@@ -273,10 +306,24 @@ final class Updater {
             fail(error, userInitiated: userInitiated)
             return
         }
+        // The copy on disk is now the new version: nothing more is exchanged from here on.
         backend.discard(s, committed: true)
         staged = nil
+        pending = nil
+        approved = false
+        installed = s.version
+        state = .installed(s.version)
+        busy = false
         NSLog("Curtain: installed %@, relaunching", s.version.description)
-        backend.relaunch()
+        if !backend.relaunch() {
+            // The new copy is in place but this process is still the old one.
+            informRestart(s.version)
+        }
+    }
+
+    private func informRestart(_ version: AppVersion) {
+        inform("Curtain \(version) is installed.",
+               "It couldn't reopen by itself. Choose Quit Curtain from its menu, then open Curtain again to use the new version.")
     }
 
     private func fail(_ error: Error, userInitiated: Bool) {
@@ -297,13 +344,15 @@ final class Updater {
     // MARK: Relaunch
 
     /// Opens the app at `url` once this process has exited, then quits. Called only once the
-    /// curtain is open, so quitting changes nothing on screen.
-    static func relaunch(_ url: URL) {
+    /// curtain is open, so quitting changes nothing on screen. False if the helper that
+    /// reopens the app couldn't start; the app then keeps running.
+    static func relaunch(_ url: URL) -> Bool {
         do { try startRelauncher(waitingFor: ProcessInfo.processInfo.processIdentifier, open: url) } catch {
             NSLog("Curtain: relaunch failed: %@", error.localizedDescription)
-            return
+            return false
         }
         NSApp.terminate(nil)
+        return true
     }
 
     /// Starts a shell that waits for `pid` to exit, then runs `opener` on `url`. It
@@ -371,7 +420,7 @@ final class LiveUpdateBackend: UpdateBackend {
     }
 
     func checkReplaceable() throws { try UpdateInstaller.checkTarget(target, current: current) }
-    func relaunch() { Updater.relaunch(app) }
+    func relaunch() -> Bool { Updater.relaunch(app) }
 }
 
 /// The update windows: an `NSAlert`'s panel shown without a modal loop, its buttons wired
