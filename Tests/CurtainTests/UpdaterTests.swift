@@ -114,8 +114,7 @@ final class FakeCurtain {
 
     var canAct: Bool { UpdateTiming.mayAct(phase: machine.phase, closePending: closePending) }
     var isQuiet: Bool {
-        UpdateTiming.isQuiet(phase: machine.phase, closePending: closePending, openSince: openSince, now: now,
-                             restoreRecordExists: restoreRecordExists)
+        UpdateTiming.isQuiet(phase: machine.phase, closePending: closePending, openSince: openSince, now: now)
     }
 
     /// One event, with the app's bookkeeping: a close counts; finishing opening restarts the minute.
@@ -150,10 +149,12 @@ final class UpdaterTests: XCTestCase {
     override func tearDown() async throws { UserDefaults(suiteName: suite)!.removePersistentDomain(forName: suite) }
 
     private func makeUpdater() -> Updater {
-        Updater(backend: backend, prompts: prompts, current: AppVersion("0.3.0"), defaults: UserDefaults(suiteName: suite)!,
-                autoCheck: { true }, autoInstall: { [unowned self] in self.autoInstall },
-                canAct: { [unowned self] in self.curtain.canAct }, isQuiet: { [unowned self] in self.curtain.isQuiet },
-                closeCount: { [unowned self] in self.curtain.closes })
+        let u = Updater(backend: backend, prompts: prompts, current: AppVersion("0.3.0"), defaults: UserDefaults(suiteName: suite)!,
+                        autoCheck: { true }, autoInstall: { [unowned self] in self.autoInstall },
+                        canAct: { [unowned self] in self.curtain.canAct }, isQuiet: { [unowned self] in self.curtain.isQuiet },
+                        closeCount: { [unowned self] in self.curtain.closes })
+        u.restoreRecordPresent = { [unowned self] in self.curtain.restoreRecordExists }
+        return u
     }
 
     /// Lets suspended tasks run until `condition` holds.

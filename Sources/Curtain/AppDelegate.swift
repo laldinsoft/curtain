@@ -18,7 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// How many times the curtain has started to close since launch.
     private var closes = 0
     /// The controller's brightness restore record; read only, to hold back automatic restarts.
-    private let restoreRecord = RestoreStore.standard().url
+    private let restoreRecord = RestoreStore.standard()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
@@ -52,10 +52,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             canAct: { [unowned self] in UpdateTiming.mayAct(phase: curtain.phase, closePending: closePending) },
             isQuiet: { [unowned self] in
                 UpdateTiming.isQuiet(phase: curtain.phase, closePending: closePending, openSince: openSince,
-                                     now: ProcessInfo.processInfo.systemUptime,
-                                     restoreRecordExists: FileManager.default.fileExists(atPath: restoreRecord.path))
+                                     now: ProcessInfo.processInfo.systemUptime)
             },
             closeCount: { [unowned self] in closes })
+        updater.restoreRecordPresent = { [unowned self] in restoreRecord.mayExist }
         self.updater = updater
 
         let menu = MenuBarController(shortcut: shortcut)

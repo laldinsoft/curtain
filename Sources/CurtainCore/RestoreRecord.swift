@@ -60,4 +60,12 @@ public struct RestoreStore: Sendable {
     }
 
     public func clear() { try? FileManager.default.removeItem(at: url) }
+
+    /// False only when the record is certainly not there. A lookup that fails for any other
+    /// reason (a folder that can't be searched, say) counts as present.
+    public var mayExist: Bool {
+        var st = stat()
+        if lstat(url.path, &st) == 0 { return true }
+        return errno != ENOENT
+    }
 }

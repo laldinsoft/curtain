@@ -86,9 +86,24 @@ final class Updater {
     }
     private(set) var approval: Approval?
     var approved: Bool { approval != nil }
-    /// A version the user said Not Now to, and when: no automatic install of it for a day.
-    private(set) var declined: (version: AppVersion, at: Date)?
+    /// Not Now, per version: when each was declined (UserDefaults `declinedUpdates`, so it
+    /// outlasts a restart). For a day the version isn't installed by itself; a click on
+    /// Install for that version ends it.
     static let declineHold: TimeInterval = 24 * 3600
+    private var declines: [String: Date] {
+        get { defaults.dictionary(forKey: "declinedUpdates") as? [String: Date] ?? [:] }
+        set { defaults.set(newValue.filter { isWithinHold($0.value) }, forKey: "declinedUpdates") }
+    }
+    private func isWithinHold(_ at: Date) -> Bool { now().timeIntervalSince(at) < Self.declineHold }
+    /// Whether the user said Not Now to `version` within the last day.
+    func isDeclined(_ version: AppVersion) -> Bool { declines[version.description].map(isWithinHold) ?? false }
+    /// A version that `allowed` would let go in by itself, apart from the gate's other conditions.
+    private func installsByItself(_ v: AppVersion) -> Bool {
+        approval?.version == v || (autoInstall() && !isDeclined(v))
+    }
+    /// The brightness restore record is on disk, or can't be ruled out: a restart could put
+    /// those old levels back, so nothing restarts by itself meanwhile. A fresh click still does.
+    var restoreRecordPresent: () -> Bool = { false }
     /// A check, an offer or an install is running.
     private(set) var busy = false
     /// The version swapped in on disk. Once set, nothing else is checked or exchanged:
@@ -157,9 +172,11 @@ final class Updater {
         case .downloading(let v): return "Downloading \(v)…"
         case .ready(let v):
             if !confirmed { return "Version \(v) is ready · waits for the next successful check, or install it now" }
-            let declinedThis = declined?.version == v
-            return approval?.version == v || (autoInstall() && !declinedThis)
-                ? "Version \(v) is ready and installs once the curtain has been open a minute" : "Version \(v) is ready to install"
+            guard installsByItself(v) else { return "Version \(v) is ready to install" }
+            if restoreRecordPresent() {
+                return "Version \(v) is ready · held back while an earlier brightness record is still on disk, or install it now"
+            }
+            return "Version \(v) is ready and installs once the curtain has been open a minute"
         case .failed(let why): return "Failed: \(why)"
         case .installed(let v): return "Version \(v) is installed · quit and reopen Curtain to use it"
         }
@@ -214,7 +231,7 @@ final class Updater {
         busy = false
         if answer == .later {
             approval = nil
-            declined = (release.version, now())
+            declines[release.version.description] = now()
         }
         return answer
     }
@@ -332,13 +349,11 @@ final class Updater {
     /// - a click in the current open period (the curtain hasn't closed since) needs only the
     ///   curtain open;
     /// - anything else needs a quiet minute, the last check to have confirmed this version,
-    ///   and either the user's click for this version or automatic installs (not for a
-    ///   version declined within the last day).
+    ///   no restore record that can't be ruled out, and either the user's click for this
+    ///   version or automatic installs (not for a version declined within the last day).
     private func allowed(_ s: UpdateInstaller.Staged, click: Int?) -> Bool {
-        let approvedThis = approval?.version == s.version
-        if click != nil, approvedThis, approval?.closes == closeCount(), canAct() { return true }
-        let declinedThis = declined.map { $0.version == s.version && now().timeIntervalSince($0.at) < Self.declineHold } ?? false
-        return confirmed && (approvedThis || (autoInstall() && !declinedThis)) && isQuiet()
+        if click != nil, approval?.version == s.version, approval?.closes == closeCount(), canAct() { return true }
+        return confirmed && installsByItself(s.version) && !restoreRecordPresent() && isQuiet()
     }
 
     /// Puts the staged update in, in this order:
@@ -354,7 +369,7 @@ final class Updater {
         guard let s = staged, !busy, installed == nil else { return }
         if let click {
             approval = Approval(version: s.version, closes: click)
-            declined = nil
+            declines[s.version.description] = nil
         }
         guard allowed(s, click: click) else { state = .ready(s.version); return }
         busy = true

@@ -51,11 +51,12 @@ acts only if:
   team and is notarized (the code requirement's `notarized`; the app doesn't
   separately check that the ticket is stapled), Gatekeeper accepts it, and its
   version equals the tag;
-- the copy that is running is still the one on disk (not moved, replaced or
-  changed), its folder is writable, and its disk can swap two folders in one
-  step.
+- the copy that is running is still at its path (same folder entry, bundle id
+  and version as at launch; its contents aren't fingerprinted), its folder is
+  writable, and its disk can swap two folders in one step.
 
-A release that misses any of these is refused, and nothing is replaced.
+A release that misses any of these is refused, and nothing is replaced. After a
+swap the old copy goes to the Trash; nothing is ever deleted.
 
 **When it reaches users.** A running copy with both switches on reads the feed
 about 30 seconds after it starts and then about once a day. It downloads the

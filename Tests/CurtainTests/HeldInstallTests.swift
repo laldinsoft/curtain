@@ -23,8 +23,20 @@ final class HeldInstallTests: XCTestCase {
                             canAct: { [unowned self] in c.canAct }, isQuiet: { [unowned self] in c.isQuiet },
                             closeCount: { [unowned self] in c.closes })
             u.now = { [unowned self] in clock }
+            u.restoreRecordPresent = { [unowned self] in c.restoreRecordExists }
             return u
         }()
+
+        /// The updater after a restart: a new one on the same defaults.
+        func restarted() -> Updater {
+            let u = Updater(backend: self, prompts: p, current: AppVersion("0.3.0"), defaults: UserDefaults(suiteName: suite)!,
+                            autoCheck: { true }, autoInstall: { [unowned self] in auto },
+                            canAct: { [unowned self] in c.canAct }, isQuiet: { [unowned self] in c.isQuiet },
+                            closeCount: { [unowned self] in c.closes })
+            u.now = { [unowned self] in clock }
+            u.restoreRecordPresent = { [unowned self] in c.restoreRecordExists }
+            return u
+        }
 
         func fetchRelease() async throws -> ReleaseInfo { try await b.fetchRelease() }
         func prepare(_ r: ReleaseInfo, current: AppVersion?) async throws -> UpdateInstaller.Staged { try await b.prepare(r, current: current) }
@@ -243,9 +255,86 @@ final class HeldInstallTests: XCTestCase {
         XCTAssertEqual(r.b.commits, 1)
     }
 
-    func testTheGateRefusesWithARestoreRecord() {
-        XCTAssertFalse(UpdateTiming.isQuiet(phase: .open, closePending: false, openSince: 0, now: 1000, restoreRecordExists: true))
-        XCTAssertTrue(UpdateTiming.isQuiet(phase: .open, closePending: false, openSince: 0, now: 1000, restoreRecordExists: false))
+    /// QA round 2: with a record present the automatic and held paths wait, and the status line
+    /// says why rather than "installs once the curtain has been open a minute". A fresh click
+    /// still goes in.
+    func testARestoreRecordHoldsBackAndTheStatusSaysSo() async {
+        for k in 0..<3 {
+            let r = Rig()
+            defer { r.clean() }
+            r.auto = k == 0
+            let task = await r.suspend(2)
+            if k == 1 { r.c.close(); r.c.open(); r.c.wait(120) }
+            r.c.restoreRecordExists = true
+            await r.resume(task); await r.u.tick()
+            let label = ["automatic", "held", "fresh"][k]
+            XCTAssertEqual(r.b.commits, k == 2 ? 1 : 0, label)
+            if k < 2 { XCTAssertTrue(r.u.statusText.contains("brightness record"), "\(label): \(r.u.statusText)") }
+            r.c.restoreRecordExists = false; await r.u.tick()
+            XCTAssertEqual(r.b.commits, 1, label)
+        }
+    }
+
+    // MARK: QA round 2: Not Now lasts a day per version, across restarts
+
+    func testNotNowSurvivesARestart() async {
+        let r = Rig()
+        defer { r.clean() }
+        r.auto = true; r.p.accepts = false
+        await r.u.check(userInitiated: true)  // Not Now to 0.4.0
+        XCTAssertTrue(r.u.isDeclined(AppVersion("0.4.0")!))
+        r.u.discardStaged()
+        let next = r.restarted()
+        XCTAssertTrue(next.isDeclined(AppVersion("0.4.0")!), "kept in the defaults")
+        r.clock += 30; r.c.openSince = r.c.now; r.c.wait(30)
+        await next.check(userInitiated: false)  // the launch check downloads it
+        r.clock += 30; r.c.wait(30); await next.tick()
+        XCTAssertEqual(r.b.commits, 0, "a day's deferral, across the restart")
+        XCTAssertTrue(next.statusText.hasSuffix("is ready to install"), next.statusText)
+    }
+
+    func testNotNowHoldsForEachVersionDeclined() async {
+        let r = Rig()
+        defer { r.clean() }
+        r.auto = true; r.p.accepts = false
+        await r.u.check(userInitiated: true)          // Not Now to 0.4.0
+        r.b.publish("0.5.0"); await r.u.check(userInitiated: true)  // and to 0.5.0
+        r.b.publish("0.4.0"); r.c.wait(120)
+        await r.u.check(userInitiated: false)         // 0.5.0 withdrawn: 0.4.0 is the latest again
+        XCTAssertEqual(r.b.commits, 0, "both deferrals kept")
+        XCTAssertTrue(r.u.isDeclined(AppVersion("0.4.0")!) && r.u.isDeclined(AppVersion("0.5.0")!))
+        XCTAssertFalse(r.u.isDeclined(AppVersion("0.6.0")!), "a version never declined")
+    }
+
+    func testAClickOverridesNotNowForThatVersion() async {
+        let r = Rig()
+        defer { r.clean() }
+        r.auto = true; r.p.accepts = false
+        await r.u.check(userInitiated: true)
+        XCTAssertTrue(r.u.isDeclined(AppVersion("0.4.0")!))
+        r.p.accepts = true
+        await r.u.check(userInitiated: true)          // Install this time
+        XCTAssertEqual(r.b.commits, 1)
+        XCTAssertFalse(r.u.isDeclined(AppVersion("0.4.0")!))
+    }
+
+    /// QA's expiry probe: a copy staged behind the curtain, Not Now, then the feed changes. Just
+    /// before a day nothing happens; at a day the check runs first, then whatever is current goes in.
+    func testNotNowExpiresAtADayAndTheCheckComesFirst() async {
+        for latest in ["0.3.0", "0.4.0", "0.5.0"] {
+            let r = Rig()
+            defer { r.clean() }
+            r.auto = true; r.p.accepts = false
+            r.c.close(); await r.u.check(userInitiated: false)
+            r.c.open(); r.c.wait(15)
+            await r.u.check(userInitiated: true)      // Not Now
+            r.b.publish(latest)
+            r.c.wait(86_400); r.clock += 86_399.99
+            await r.u.tick()
+            XCTAssertEqual(r.b.commits, 0, latest)
+            r.clock += 0.01; await r.u.tick()
+            XCTAssertEqual(r.u.installed, latest == "0.3.0" ? nil : AppVersion(latest), latest)
+        }
     }
 
     // MARK: QA's other probes, kept

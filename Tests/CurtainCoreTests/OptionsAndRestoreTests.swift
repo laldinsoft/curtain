@@ -69,6 +69,26 @@ final class OptionsAndRestoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.url.path))
     }
 
+    /// Only a certain absence counts as absent: a folder that can't be searched hides the
+    /// record, so it counts as present (QA round 2, mode 0400).
+    func testARecordThatCantBeLookedUpCountsAsPresent() throws {
+        let store = tempStore()
+        let folder = store.url.deletingLastPathComponent()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        XCTAssertFalse(store.mayExist, "no folder, no record")
+        try store.save(RestoreRecord(displays: [.init(id: 1, brightness: 0.5)]))
+        XCTAssertTrue(store.mayExist)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: folder.path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.url.path), "what fileExists said")
+        XCTAssertTrue(store.mayExist, "can't be looked up: present")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        store.clear()
+        XCTAssertFalse(store.mayExist)
+    }
+
     func testEmptyRecord() {
         XCTAssertTrue(RestoreRecord().isEmpty)
         XCTAssertFalse(RestoreRecord(keyboards: [.init(id: 1, brightness: 0, autoBrightness: false)]).isEmpty)

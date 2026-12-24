@@ -53,19 +53,24 @@ From the release after 0.3.0, Curtain updates itself. It checks this repository'
 release about 30 seconds after it starts and then about once a day while it runs (a Mac that
 is asleep, or a copy with checking off, doesn't check). A new version goes in only if its
 checksum matches, it is signed by Laldinsoft and notarized by Apple, and it is newer than the
-copy that is running. It then takes that copy's place in one step and Curtain reopens. If the
-copy was moved, replaced or changed since Curtain started, if its folder can't be changed, or
-if its disk can't swap two folders in one step, nothing is replaced. Curtain says why in a
+copy that is running. It then takes that copy's place in one step, the old copy goes to the
+Trash (never deleted), and Curtain reopens. If the Trash refuses it, the menu's update line says
+where it was left. If the copy was moved or replaced since Curtain started, if its folder can't
+be changed, or if its disk can't swap two folders in one step, nothing is replaced: quit and
+reopen Curtain, or download the new version and replace the app by hand. Curtain says why in a
 window if you asked for the update, and otherwise on the menu's update line.
 
 **What waits for the curtain.** Reopening the app would light the screen and release the
 keyboard, so an update never installs, restarts Curtain or shows a window while the curtain is
 closed, closing or opening. Checking, downloading and verifying can still happen behind it.
-- An automatic install waits until the curtain has been open for a minute.
+- An automatic install waits until the curtain has been open for a minute, and until the latest
+  check has succeeded and still offers that version.
 - An install you click while the curtain is open goes in as soon as it is downloaded and
   verified. If the curtain closes before then, it waits until the curtain has been open for a minute.
-- **Not Now** cancels an install you clicked earlier, and holds back an automatic install of that
-  version for a day.
+- **Not Now** cancels an install you clicked earlier, and holds back automatic installs of that
+  version for a day, also after Curtain restarts. Choosing Install for that version ends it.
+- If brightness levels saved when the curtain closed are still on disk, nothing installs by
+  itself (a restart would put those old levels back); the menu's update line says so.
 
 **Updates ▸ Check for Updates…** in the menu checks at once. **Updates ▸ Check Automatically**
 turns off the checks at launch and every day. **Install Automatically** turns off only the
