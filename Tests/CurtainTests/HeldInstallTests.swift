@@ -35,7 +35,7 @@ final class HeldInstallTests: XCTestCase {
         }
         func relaunch() -> Bool { observed.append("relaunch"); return b.relaunch() }
         func checkReplaceable() throws {}
-        func discard(_ s: UpdateInstaller.Staged, committed: Bool) { b.discard(s, committed: committed) }
+        func discard(_ s: UpdateInstaller.Staged, committed: Bool) -> UpdateInstaller.Cleanup { b.discard(s, committed: committed) }
         func clean() { UserDefaults(suiteName: suite)!.removePersistentDomain(forName: suite) }
 
         /// Starts a check (manual unless automatic installs are on) and holds it at the fetch (0),

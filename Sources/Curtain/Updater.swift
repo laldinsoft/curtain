@@ -14,7 +14,9 @@ protocol UpdateBackend: AnyObject {
     func reverify(_ staged: UpdateInstaller.Staged) async throws
     /// Only the exchange. Quick and synchronous: called straight after the final go-ahead.
     func swap(_ staged: UpdateInstaller.Staged) throws
-    func discard(_ staged: UpdateInstaller.Staged, committed: Bool)
+    /// After an exchange, moves what came out to the Trash; otherwise removes the staging.
+    @discardableResult
+    func discard(_ staged: UpdateInstaller.Staged, committed: Bool) -> UpdateInstaller.Cleanup
     func checkReplaceable() throws
     /// Starts the new copy and quits. False if it couldn't, leaving this process running.
     func relaunch() -> Bool
@@ -89,6 +91,9 @@ final class Updater {
     /// The version swapped in on disk. Once set, nothing else is checked or exchanged:
     /// the app is relaunching, or must be reopened by hand.
     private(set) var installed: AppVersion?
+    /// Where the copy an update replaced was left, when the Trash refused it. Kept across the
+    /// restart, and shown until nothing is at that path any more.
+    private(set) var leftover: String? { didSet { defaults.set(leftover, forKey: "updateLeftover") } }
 
     let current: AppVersion?
     private let defaults: UserDefaults
@@ -120,6 +125,7 @@ final class Updater {
         self.isQuiet = isQuiet
         self.closeCount = closeCount
         lastChecked = defaults.object(forKey: "lastUpdateCheck") as? Date
+        leftover = defaults.string(forKey: "updateLeftover").flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
     }
 
     /// The app's own updater: GitHub, the real installer, the update windows.
@@ -134,6 +140,11 @@ final class Updater {
     }
 
     var statusText: String {
+        guard let leftover, FileManager.default.fileExists(atPath: leftover) else { return stateText }
+        return "\(stateText) · the previous version couldn't go to the Trash and is at \(leftover)"
+    }
+
+    private var stateText: String {
         let checked = lastChecked.map { " · checked \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""
         switch state {
         case .idle: return autoCheck() ? "Version \(current?.description ?? "?")\(checked)" : "Automatic checks are off\(checked)"
@@ -352,7 +363,8 @@ final class Updater {
             return
         }
         // The copy on disk is now the new version: nothing more is exchanged from here on.
-        backend.discard(s, committed: true)
+        // What came out goes to the Trash; if it couldn't, say where it is (here and after the restart).
+        if case .left(let url, _) = backend.discard(s, committed: true) { leftover = url.path }
         staged = nil
         pending = nil
         approval = nil
@@ -419,12 +431,10 @@ final class LiveUpdateBackend: UpdateBackend {
     private var installer = UpdateInstaller()
     private let feed: URL
     private let app = Bundle.main.bundleURL
-    private let current: AppVersion?
     /// The copy this process was started from, as it was at launch. Only this is ever replaced.
     private let target = UpdateInstaller.Target.running()
 
     init(current: AppVersion?) {
-        self.current = current
         installer.userAgent = "Curtain/\(current?.description ?? "unknown")"
         feed = Self.feedURL()
     }
@@ -460,11 +470,11 @@ final class LiveUpdateBackend: UpdateBackend {
 
     func swap(_ staged: UpdateInstaller.Staged) throws { try installer.swap(staged) }
 
-    func discard(_ staged: UpdateInstaller.Staged, committed: Bool) {
-        UpdateInstaller.discard(staged, committed: committed)
+    func discard(_ staged: UpdateInstaller.Staged, committed: Bool) -> UpdateInstaller.Cleanup {
+        installer.discard(staged, committed: committed)
     }
 
-    func checkReplaceable() throws { try UpdateInstaller.checkTarget(target, current: current) }
+    func checkReplaceable() throws { try UpdateInstaller.checkTarget(target) }
     func relaunch() -> Bool { Updater.relaunch(app) }
 }
 

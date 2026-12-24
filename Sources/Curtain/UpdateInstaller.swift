@@ -85,62 +85,54 @@ struct UpdateInstaller: Sendable {
                 return "The disk holding \(folder) can't swap apps in one step, so Curtain left this copy as it was. Download the new version from GitHub and replace the app by hand."
             case .replaceFailed(let why): return "The new version couldn't be put in place, so this copy was left as it was: \(why)"
             case .notTheRunningCopy:
-                return "The Curtain app on disk isn't the one that is running, so it wasn't updated. Quit Curtain and open it again."
+                return "The Curtain app on disk isn't the one that is running, so it wasn't updated. Quit Curtain and open it again, or download the new version from GitHub and replace the app by hand."
             case .targetChanged(let p):
-                return "The Curtain app at \(p) was moved, replaced or changed after Curtain started, so it was left as it is. Quit Curtain and open it again."
+                return "The Curtain app at \(p) was moved or replaced after Curtain started, so it was left as it is. Quit Curtain and open it again, or download the new version from GitHub and replace the app by hand."
             case .newerInPlace(let v):
                 return "Curtain \(v) is already in place, so nothing was installed. Quit Curtain and open it again to use it."
             }
         }
     }
 
-    /// What a bundle on disk is: which directory (volume and inode), which app, which
-    /// version, and which exact code. Two snapshots are equal only for the same bundle,
-    /// unmoved and unchanged.
-    struct Identity: Sendable, Equatable {
+    /// The copy an update replaces: the bundle this process was started from, as it was at
+    /// launch. A cheap check, not a fingerprint: nothing is ever deleted on the strength of
+    /// it (whatever comes out of the exchange goes to the Trash), so it only has to catch a
+    /// copy that was moved, replaced or updated by hand since launch.
+    struct Target: Sendable, Equatable {
+        let url: URL
+        /// Volume and inode of the bundle directory.
         let device: UInt64
         let inode: UInt64
-        let bundleID: String?
-        let version: String?
-        let build: String?
-        /// SHA-256 over every file in the bundle (paths, contents and symlink targets).
-        let content: Data?
+        /// The version this process is running.
+        let version: AppVersion
 
-        /// The same directory, whatever has happened to its contents.
-        func isSameDirectory(as other: Identity) -> Bool { device == other.device && inode == other.inode }
+        /// The bundle at `url`, if it is a directory with our bundle id and `version`.
+        static func capture(_ url: URL, version: AppVersion?) -> Target? {
+            guard let version, let found = Found.at(url), found.bundleID == UpdateInstaller.bundleID,
+                  found.version == version else { return nil }
+            return Target(url: url, device: found.device, inode: found.inode, version: version)
+        }
 
-        /// Nil when there is no bundle directory at `url`.
-        static func of(_ url: URL) -> Identity? {
-            var st = stat()
-            guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
-            let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist")) as? [String: Any]
-            return Identity(device: UInt64(bitPattern: Int64(st.st_dev)), inode: UInt64(st.st_ino),
-                            bundleID: info?["CFBundleIdentifier"] as? String,
-                            version: info?["CFBundleShortVersionString"] as? String,
-                            build: info?["CFBundleVersion"] as? String,
-                            content: UpdateInstaller.treeHash(of: url))
+        /// The running app's own bundle.
+        static func running(_ bundle: Bundle = .main) -> Target? {
+            capture(bundle.bundleURL, version: AppVersion(bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
         }
     }
 
-    /// The installed copy an update is for: the bundle this process was started from, as it
-    /// was when the app launched. An update replaces this and nothing else.
-    struct Target: Sendable, Equatable {
-        let url: URL
-        let identity: Identity
+    /// What is at a path now: a stat and the Info.plist, nothing more.
+    struct Found {
+        let device: UInt64
+        let inode: UInt64
+        let bundleID: String?
+        let version: AppVersion?
 
-        /// The bundle at `url` as it is now (tests, and `running()`).
-        static func capture(_ url: URL) -> Target? {
-            Identity.of(url).map { Target(url: url, identity: $0) }
-        }
-
-        /// The running app's own bundle, if the copy on disk is the code that is running.
-        static func running(_ bundle: Bundle = .main) -> Target? {
-            guard let target = capture(bundle.bundleURL) else { return nil }
-            let running = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            guard target.identity.version == running else { return nil }
-            // Any slice: under Rosetta the running code is the x86_64 one.
-            if let mine = UpdateInstaller.runningCDHash(), !UpdateInstaller.cdhashes(at: target.url).contains(mine) { return nil }
-            return target
+        static func at(_ url: URL) -> Found? {
+            var st = stat()
+            guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+            let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist")) as? [String: Any]
+            return Found(device: UInt64(bitPattern: Int64(st.st_dev)), inode: UInt64(st.st_ino),
+                         bundleID: info?["CFBundleIdentifier"] as? String,
+                         version: (info?["CFBundleShortVersionString"] as? String).flatMap(AppVersion.init))
         }
     }
 
@@ -149,15 +141,23 @@ struct UpdateInstaller: Sendable {
         let version: AppVersion
         /// The verified app, on the installed app's own volume.
         let app: URL
-        /// The folder holding it, removed by `discard`.
+        /// The private folder holding it, made by `prepare`.
         let folder: URL
         /// The copy it replaces.
         let target: Target
-        /// The staged app as verified; `discard` removes it only while it is still this.
-        let identity: Identity?
         let current: AppVersion?
 
         var installed: URL { target.url }
+    }
+
+    /// What `discard` did.
+    enum Cleanup: Equatable, Sendable {
+        /// The staging folder is gone (nothing had been exchanged).
+        case removed
+        /// What came out of the exchange is in the Trash, at this path if macOS said.
+        case trashed(URL?)
+        /// Something couldn't be moved or removed and is still at this path.
+        case left(URL, String)
     }
 
     var appRequirement = Self.appRequirement()
@@ -177,18 +177,26 @@ struct UpdateInstaller: Sendable {
     var exchange: @Sendable (String, String) -> Int32 = { a, b in
         renamex_np(a, b, UInt32(RENAME_SWAP)) == 0 ? 0 : errno
     }
+    /// Moves an item to the user's Trash; tests replace it with a folder of their own.
+    var trash: @Sendable (URL) throws -> URL? = { url in
+        var out: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &out)
+        return out as URL?
+    }
 
     // MARK: Steps
 
-    /// The copy at the target's path must still be the one that is running: not moved,
-    /// replaced, changed, or already newer. Checked before any download and again at the swap.
-    static func checkTarget(_ target: Target?, current: AppVersion?) throws {
+    /// The copy at the target's path must still be the one that is running: the same
+    /// directory (volume and inode), our bundle id and the version we run. A stat and a plist
+    /// read, so it is quick enough to run straight before the exchange.
+    static func checkTarget(_ target: Target?) throws {
         guard let target else { throw Failure.notTheRunningCopy }
-        guard let now = Identity.of(target.url) else { throw Failure.targetChanged(target.url.path) }
-        if let v = now.version.flatMap(AppVersion.init), let current, v > current, now.bundleID == bundleID {
+        guard let now = Found.at(target.url) else { throw Failure.targetChanged(target.url.path) }
+        if let v = now.version, v > target.version, now.bundleID == bundleID {
             throw Failure.newerInPlace(v.description)
         }
-        guard now == target.identity else { throw Failure.targetChanged(target.url.path) }
+        guard now.device == target.device, now.inode == target.inode, now.bundleID == bundleID,
+              now.version == target.version else { throw Failure.targetChanged(target.url.path) }
         try checkReplaceable(target.url)
     }
 
@@ -278,7 +286,7 @@ struct UpdateInstaller: Sendable {
     /// left behind; on success the caller must `commit` or `discard` the result.
     func prepare(_ release: ReleaseInfo, over target: Target, current: AppVersion?) async throws -> Staged {
         if let current, !(release.version > current) { throw Failure.notNewer(release.version.description) }
-        try Self.checkTarget(target, current: current)
+        try Self.checkTarget(target)
         let installed = target.url
         let fm = FileManager.default
         let work = fm.temporaryDirectory.appendingPathComponent("\(Self.workPrefix)\(UUID().uuidString)", isDirectory: true)
@@ -296,8 +304,7 @@ struct UpdateInstaller: Sendable {
         do {
             let app = try extractApp(from: dmg, into: folder)
             try verify(app: app, announced: release.version, current: current)
-            return Staged(version: release.version, app: app, folder: folder, target: target,
-                          identity: Identity.of(app), current: current)
+            return Staged(version: release.version, app: app, folder: folder, target: target, current: current)
         } catch {
             try? fm.removeItem(at: folder)
             throw error
@@ -318,14 +325,12 @@ struct UpdateInstaller: Sendable {
         try swap(staged)
     }
 
-    /// Exchanges the staged app with the installed one in a single rename. Quick: the
-    /// target's identity is checked once more (a stat and the signature's hash), then one
-    /// system call. A copy moved, replaced, changed or already newer is refused untouched.
+    /// Exchanges the staged app with the installed one in a single rename. Quick: the cheap
+    /// target check (a stat and a plist read), then one system call. A copy moved, replaced
+    /// or already newer is refused untouched. The incoming app was verified by `reverify`,
+    /// off the main thread, before the final go-ahead.
     func swap(_ staged: Staged) throws {
-        try Self.checkTarget(staged.target, current: staged.current)
-        if let identity = staged.identity, Identity.of(staged.app) != identity {
-            throw Failure.untrustedApp("the staged copy changed")
-        }
+        try Self.checkTarget(staged.target)
         let status = exchange(staged.app.path, staged.installed.path)
         guard status == 0 else {
             // A failed exchange moved nothing: the installed app is where it was.
@@ -336,32 +341,31 @@ struct UpdateInstaller: Sendable {
         }
     }
 
-    /// Removes the staging folder, but only when what it holds is known:
-    /// - after a successful commit, the copy we meant to replace (the target, unchanged),
-    ///   with the new version confirmed at the installed path;
-    /// - otherwise, the staged app itself, as verified.
-    /// Anything else (a copy that took the target's place before the exchange, a changed
-    /// staged app, an empty or unreadable slot) is kept, so nothing that could be someone's
-    /// only copy is ever deleted. Returns whether the folder was removed.
+    /// Cleans up after an update:
+    /// - after a successful exchange, whatever came out of it (normally the old copy) goes to
+    ///   the Trash, never deleted, then the emptied staging folder is removed. If the Trash
+    ///   refuses, it stays where it is and `.left` says where;
+    /// - otherwise nothing was exchanged: the staging folder is ours (`prepare` made it in
+    ///   the system's item-replacement directory) and is removed whole. A failure is `.left`.
     @discardableResult
-    static func discard(_ staged: Staged, committed: Bool) -> Bool {
-        let inStaging = Identity.of(staged.app)
-        if committed {
-            let info = NSDictionary(contentsOf: staged.installed.appendingPathComponent("Contents/Info.plist")) as? [String: Any]
-            guard (info?["CFBundleShortVersionString"] as? String).flatMap(AppVersion.init) == staged.version,
-                  inStaging == staged.target.identity else {
-                NSLog("Curtain: kept %@: it isn't the copy the update replaced", staged.folder.path)
-                return false
-            }
-        } else if let inStaging {
-            guard let identity = staged.identity, inStaging == identity,
-                  !inStaging.isSameDirectory(as: staged.target.identity) else {
-                NSLog("Curtain: kept %@: it isn't the staged update", staged.folder.path)
-                return false
+    func discard(_ staged: Staged, committed: Bool) -> Cleanup {
+        let fm = FileManager.default
+        guard committed else {
+            do { try fm.removeItem(at: staged.folder); return .removed } catch {
+                NSLog("Curtain: couldn't remove the update's staging folder %@: %@", staged.folder.path, error.localizedDescription)
+                return .left(staged.folder, error.localizedDescription)
             }
         }
-        try? FileManager.default.removeItem(at: staged.folder)
-        return true
+        var outcome = Cleanup.removed
+        var st = stat()
+        if lstat(staged.app.path, &st) == 0 {
+            do { outcome = .trashed(try trash(staged.app)) } catch {
+                NSLog("Curtain: the previous copy is still at %@: %@", staged.app.path, error.localizedDescription)
+                return .left(staged.app, error.localizedDescription)
+            }
+        }
+        rmdir(staged.folder.path)  // only if empty
+        return outcome
     }
 
     /// The prefix of the download folders `prepare` makes in the temporary directory.
@@ -474,63 +478,6 @@ struct UpdateInstaller: Sendable {
         if nested { flags.insert(SecCSFlags(rawValue: kSecCSCheckNestedCode)) }
         status = SecStaticCodeCheckValidity(code, flags, req)
         return status == errSecSuccess ? nil : message(status)
-    }
-
-    /// The cdhashes of the signed code at `url`, one per architecture slice found.
-    static func cdhashes(at url: URL) -> Set<Data> {
-        var out = Set<Data>()
-        for arch in [nil, "arm64", "arm64e", "x86_64"] as [String?] {
-            var code: SecStaticCode?
-            let attributes = arch.map { [kSecCodeAttributeArchitecture as String: $0] as CFDictionary }
-            let status = attributes.map { SecStaticCodeCreateWithPathAndAttributes(url as CFURL, [], $0, &code) }
-                ?? SecStaticCodeCreateWithPath(url as CFURL, [], &code)
-            guard status == errSecSuccess, let code else { continue }
-            var info: CFDictionary?
-            guard SecCodeCopySigningInformation(code, [], &info) == errSecSuccess,
-                  let unique = (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data else { continue }
-            out.insert(unique)
-        }
-        return out
-    }
-
-    /// The cdhash of this process's own code, or nil if it isn't signed.
-    static func runningCDHash() -> Data? {
-        var me: SecCode?
-        guard SecCodeCopySelf([], &me) == errSecSuccess, let me else { return nil }
-        var code: SecStaticCode?
-        guard SecCodeCopyStaticCode(me, [], &code) == errSecSuccess, let code else { return nil }
-        var info: CFDictionary?
-        guard SecCodeCopySigningInformation(code, [], &info) == errSecSuccess,
-              let dict = info as? [String: Any] else { return nil }
-        return dict[kSecCodeInfoUnique as String] as? Data
-    }
-
-    /// SHA-256 over the bundle's tree: each entry's relative path and kind, a file's bytes,
-    /// a link's destination, in sorted order. Nil if any entry can't be read. Curtain's
-    /// bundle is a few files and about 2 MB, so this is quick enough to run at the swap.
-    static func treeHash(of url: URL) -> Data? {
-        let fm = FileManager.default
-        guard let entries = fm.subpaths(atPath: url.path) else { return nil }
-        var hasher = SHA256()
-        // Finder may drop a .DS_Store into a bundle someone browsed; it isn't part of the app.
-        for rel in entries.sorted() where (rel as NSString).lastPathComponent != ".DS_Store" {
-            let path = url.appendingPathComponent(rel).path
-            guard let type = (try? fm.attributesOfItem(atPath: path))?[.type] as? FileAttributeType else { return nil }
-            hasher.update(data: Data("\(rel)\u{0}\(type.rawValue)\u{0}".utf8))
-            switch type {
-            case .typeRegular:
-                guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
-                defer { try? handle.close() }
-                while let chunk = try? handle.read(upToCount: 1 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
-            case .typeSymbolicLink:
-                guard let dest = try? fm.destinationOfSymbolicLink(atPath: path) else { return nil }
-                hasher.update(data: Data(dest.utf8))
-            default:
-                break
-            }
-            hasher.update(data: Data([0]))
-        }
-        return Data(hasher.finalize())
     }
 
     private static func message(_ status: OSStatus) -> String {

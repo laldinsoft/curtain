@@ -9,13 +9,15 @@ import XCTest
 /// `Curtain.dmg.sha256` from any published release in `tmp/update-fixture/` at the
 /// package root to run them. Without it they are skipped. Nothing here touches
 /// /Applications: every "installed" copy is a bundle in a temporary folder.
+/// The Trash is never the user's: every installer here moves "trashed" items into the
+/// test's own `Trash` folder.
 extension UpdateInstaller {
     /// Prepare, then commit straight away, as a manual install does.
     func install(_ release: ReleaseInfo, over installed: URL, current: AppVersion?) async throws -> AppVersion {
-        guard let target = Target.capture(installed) else { throw Failure.notTheRunningCopy }
+        guard let target = Target.capture(installed, version: current) else { throw Failure.notTheRunningCopy }
         let s = try await prepare(release, over: target, current: current)
-        do { try commit(s) } catch { UpdateInstaller.discard(s, committed: false); throw error }
-        UpdateInstaller.discard(s, committed: true)
+        do { try commit(s) } catch { discard(s, committed: false); throw error }
+        discard(s, committed: true)
         return s.version
     }
 }
@@ -23,10 +25,30 @@ extension UpdateInstaller {
 final class UpdateInstallerTests: XCTestCase {
     private var dir: URL!
     private let fm = FileManager.default
+    /// Stands for the user's Trash.
+    private var trashFolder: URL { dir.appendingPathComponent("Trash", isDirectory: true) }
 
     override func setUpWithError() throws {
         dir = fm.temporaryDirectory.appendingPathComponent("UpdateInstallerTests-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: trashFolder, withIntermediateDirectories: true)
+    }
+
+    /// An installer whose Trash is `trashFolder`.
+    private var testInstaller: UpdateInstaller {
+        var i = UpdateInstaller()
+        let bin = trashFolder
+        i.trash = { url in
+            let to = bin.appendingPathComponent("\(UUID().uuidString)-\(url.lastPathComponent)")
+            try FileManager.default.moveItem(at: url, to: to)
+            return to
+        }
+        return i
+    }
+
+    /// What is in the stand-in Trash.
+    private func trashed() throws -> [URL] {
+        try fm.contentsOfDirectory(at: trashFolder, includingPropertiesForKeys: nil)
     }
 
     override func tearDownWithError() throws {
@@ -125,7 +147,7 @@ final class UpdateInstallerTests: XCTestCase {
 
     func testAdHocSignedAppIsRefused() throws {
         let app = try makeApp(in: "adhoc", version: "9.9.9")
-        let installer = UpdateInstaller()
+        let installer = testInstaller
         XCTAssertThrowsError(try installer.verify(app: app, announced: AppVersion("9.9.9")!, current: AppVersion("0.3.0"))) {
             guard case .untrustedApp = $0 as? UpdateInstaller.Failure else { return XCTFail("\($0)") }
         }
@@ -169,7 +191,7 @@ final class UpdateInstallerTests: XCTestCase {
         let sum = dir.appendingPathComponent("served/Curtain.dmg.sha256")
         try Data((String(repeating: "0", count: 64) + "  Curtain.dmg\n").utf8).write(to: sum)
         let release = try localRelease(image: image, checksum: sum)
-        XCTAssertThrowsError(try awaitResult { try await UpdateInstaller().install(release, over: installed, current: AppVersion("0.3.0")) }) {
+        XCTAssertThrowsError(try awaitResult { [i = testInstaller] in try await i.install(release, over: installed, current: AppVersion("0.3.0")) }) {
             XCTAssertEqual($0 as? UpdateInstaller.Failure, .checksumMismatch)
         }
         XCTAssertEqual(try snapshot(installed), before)
@@ -187,7 +209,7 @@ final class UpdateInstallerTests: XCTestCase {
         let sum = dir.appendingPathComponent("served/Curtain.dmg.sha256")
         try Data("\(hex)  Curtain.dmg\n".utf8).write(to: sum)
         let release = try localRelease(image: image, checksum: sum)
-        XCTAssertThrowsError(try awaitResult { try await UpdateInstaller().install(release, over: installed, current: AppVersion("0.3.0")) }) {
+        XCTAssertThrowsError(try awaitResult { [i = testInstaller] in try await i.install(release, over: installed, current: AppVersion("0.3.0")) }) {
             guard case .untrustedDiskImage = $0 as? UpdateInstaller.Failure else { return XCTFail("\($0)") }
         }
         XCTAssertEqual(try snapshot(installed), before)
@@ -198,7 +220,7 @@ final class UpdateInstallerTests: XCTestCase {
         let before = try snapshot(installed)
         let release = try localRelease(image: dir.appendingPathComponent("gone/Curtain.dmg"),
                                        checksum: dir.appendingPathComponent("gone/Curtain.dmg.sha256"))
-        XCTAssertThrowsError(try awaitResult { try await UpdateInstaller().install(release, over: installed, current: AppVersion("0.3.0")) }) {
+        XCTAssertThrowsError(try awaitResult { [i = testInstaller] in try await i.install(release, over: installed, current: AppVersion("0.3.0")) }) {
             guard case .download = $0 as? UpdateInstaller.Failure else { return XCTFail("\($0)") }
         }
         XCTAssertEqual(try snapshot(installed), before)
@@ -208,7 +230,7 @@ final class UpdateInstallerTests: XCTestCase {
 
     /// An installer that accepts the ad-hoc test bundles, so commit's own re-check passes.
     private var lenient: UpdateInstaller {
-        var i = UpdateInstaller()
+        var i = testInstaller
         i.appRequirement = "identifier \"\(UpdateInstaller.bundleID)\""
         i.runsGatekeeper = false
         return i
@@ -216,12 +238,13 @@ final class UpdateInstallerTests: XCTestCase {
 
     private func stage(_ newVersion: String, over installed: URL, folder: String = "staging") throws -> UpdateInstaller.Staged {
         let app = try makeApp(in: folder, version: newVersion)
+        let current = AppVersion(version(of: installed) ?? "")
         return UpdateInstaller.Staged(version: AppVersion(newVersion)!, app: app, folder: app.deletingLastPathComponent(),
-                                      target: try XCTUnwrap(UpdateInstaller.Target.capture(installed)),
-                                      identity: UpdateInstaller.Identity.of(app), current: AppVersion(version(of: installed) ?? ""))
+                                      target: try XCTUnwrap(UpdateInstaller.Target.capture(installed, version: current)),
+                                      current: current)
     }
 
-    // MARK: Only the running copy is replaced (QA round 1, P1)
+    // MARK: Only the running copy is replaced (QA round 1, P1; round 3 design)
 
     /// QA's probe: while 0.4.0 waits, the running 0.3.0 is moved aside and another bundle (a
     /// newer Curtain, or another app) is put at its path. The update refuses, both bundles stay
@@ -242,36 +265,83 @@ final class UpdateInstallerTests: XCTestCase {
                     XCTAssertEqual($0 as? UpdateInstaller.Failure, .targetChanged(installed.path))
                 }
             }
-            UpdateInstaller.discard(s, committed: false)
+            XCTAssertEqual(testInstaller.discard(s, committed: false), .removed)
             XCTAssertEqual(try snapshot(installed), before, "the bundle now at the path is untouched")
             XCTAssertEqual(try snapshot(moved), movedBefore, "the moved original is untouched")
-            XCTAssertFalse(fm.fileExists(atPath: s.folder.path), "only our own staged copy was removed")
+            XCTAssertFalse(fm.fileExists(atPath: s.folder.path), "only our own staging was removed")
         }
     }
 
-    func testAMovedOrChangedCopyIsRefused() throws {
-        // Moved away, nothing in its place.
+    func testAMovedCopyIsRefused() throws {
         let installed = try makeApp(in: "moved", version: "0.3.0")
         let s = try stage("0.4.0", over: installed, folder: "staging-moved")
         try fm.moveItem(at: installed, to: dir.appendingPathComponent("elsewhere.app"))
         XCTAssertThrowsError(try lenient.commit(s)) { XCTAssertEqual($0 as? UpdateInstaller.Failure, .targetChanged(installed.path)) }
         XCTAssertFalse(fm.fileExists(atPath: installed.path), "nothing was put there either")
+    }
 
-        // Same directory, one file changed.
-        let other = try makeApp(in: "changed", version: "0.3.0")
-        let t = try stage("0.4.0", over: other, folder: "staging-changed")
-        let icon = other.appendingPathComponent("Contents/Resources/x.icns")
-        try fm.createDirectory(at: icon.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data([1]).write(to: icon)
-        XCTAssertThrowsError(try lenient.commit(t)) { XCTAssertEqual($0 as? UpdateInstaller.Failure, .targetChanged(other.path)) }
-        XCTAssertEqual(version(of: other), "0.3.0")
-        XCTAssertTrue(fm.fileExists(atPath: icon.path))
+    func testCaptureNeedsOurIDAndTheRunningVersion() throws {
+        let app = try makeApp(in: "capture", version: "0.3.0")
+        XCTAssertNotNil(UpdateInstaller.Target.capture(app, version: AppVersion("0.3.0")))
+        XCTAssertNotNil(UpdateInstaller.Target.capture(app, version: AppVersion("0.3")), "the same version, written short")
+        XCTAssertNil(UpdateInstaller.Target.capture(app, version: AppVersion("0.2.0")), "not the version running")
+        XCTAssertNil(UpdateInstaller.Target.capture(app, version: nil))
+        let other = try makeApp(in: "other", version: "0.3.0", id: "qa.other")
+        XCTAssertNil(UpdateInstaller.Target.capture(other, version: AppVersion("0.3.0")), "another app")
+        XCTAssertNil(UpdateInstaller.Target.capture(dir.appendingPathComponent("none.app"), version: AppVersion("0.3.0")))
+    }
+
+    /// QA round 2's P1 probe, under the new design. A file is made unreadable before launch and
+    /// another added after it: the cheap check doesn't look at contents, so the exchange goes
+    /// ahead, but the changed old copy goes to the Trash whole, the added file included. Nothing
+    /// is deleted.
+    func testAChangedOldCopyGoesToTheTrashWhole() throws {
+        let old = try makeApp(in: "old", version: "0.3.0")
+        let unreadable = old.appendingPathComponent("Contents/unreadable")
+        try Data([1]).write(to: unreadable)
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable.path)
+        let s = try stage("0.4.0", over: old)
+        try Data([2]).write(to: old.appendingPathComponent("Contents/changed"))
+        try lenient.commit(s)
+        XCTAssertEqual(version(of: old), "0.4.0")
+        guard case .trashed(let where_?) = lenient.discard(s, committed: true) else { return XCTFail("not trashed") }
+        XCTAssertEqual(version(of: where_), "0.3.0")
+        XCTAssertTrue(fm.fileExists(atPath: where_.appendingPathComponent("Contents/changed").path), "the change survives, in the Trash")
+        XCTAssertFalse(fm.fileExists(atPath: s.folder.path), "the emptied staging folder is gone")
+    }
+
+    /// If the Trash refuses, the old copy stays where it came out and `.left` says where.
+    func testWhenTheTrashRefusesTheOldCopyStaysAndSaysWhere() throws {
+        let installed = try makeApp(in: "installed", version: "0.3.0")
+        let s = try stage("0.4.0", over: installed)
+        var i = lenient
+        struct NoTrash: Error {}
+        i.trash = { _ in throw NoTrash() }
+        try i.commit(s)
+        guard case .left(let url, _) = i.discard(s, committed: true) else { return XCTFail("said it was clean") }
+        XCTAssertEqual(url, s.app)
+        XCTAssertEqual(version(of: s.app), "0.3.0", "still there")
+    }
+
+    /// Staging that never went in is our own private folder and goes whole, whatever is in it
+    /// (QA round 2 cases 0–3 and 5). A removal that fails says so (case 4).
+    func testStagingThatNeverWentInIsRemovedWholeOrReported() throws {
+        let installed = try makeApp(in: "installed", version: "0.3.0")
+        let s = try stage("0.4.0", over: installed, folder: "staging-odd")
+        try Data([1]).write(to: s.folder.appendingPathComponent("extra"))
+        XCTAssertEqual(testInstaller.discard(s, committed: false), .removed)
+        XCTAssertFalse(fm.fileExists(atPath: s.folder.path))
+
+        let t = try stage("0.4.0", over: installed, folder: "staging-locked")
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: t.folder.path)
+        guard case .left(let url, _) = testInstaller.discard(t, committed: false) else { return XCTFail("said it was removed") }
+        XCTAssertEqual(url, t.folder)
+        XCTAssertTrue(fm.fileExists(atPath: t.folder.path))
     }
 
     /// If another bundle takes the target's place after the last check (between the check and
-    /// the exchange), whatever comes out of the exchange isn't the copy we meant to replace,
-    /// so it is kept.
-    func testWhatComesOutOfTheExchangeIsDeletedOnlyIfItIsTheTarget() throws {
+    /// the exchange), whatever comes out of the exchange goes to the Trash: it is never deleted.
+    func testWhatComesOutOfTheExchangeGoesToTheTrash() throws {
         let installed = try makeApp(in: "race", version: "0.3.0")
         let s = try stage("0.4.0", over: installed, folder: "staging-race")
         let intruder = try makeApp(in: "intruder", version: "0.3.0", id: "qa.other")
@@ -285,52 +355,30 @@ final class UpdateInstallerTests: XCTestCase {
         }
         try i.commit(s)
         XCTAssertEqual(version(of: installed), "0.4.0")
-        XCTAssertFalse(UpdateInstaller.discard(s, committed: true))
-        let kept = s.app
-        XCTAssertEqual((NSDictionary(contentsOf: kept.appendingPathComponent("Contents/Info.plist")) as? [String: Any])?["CFBundleIdentifier"] as? String,
-                       "qa.other", "the displaced bundle is kept in staging")
+        guard case .trashed(let where_?) = i.discard(s, committed: true) else { return XCTFail("not trashed") }
+        XCTAssertEqual((NSDictionary(contentsOf: where_.appendingPathComponent("Contents/Info.plist")) as? [String: Any])?["CFBundleIdentifier"] as? String,
+                       "qa.other", "the displaced bundle is in the Trash, not deleted")
+        XCTAssertEqual(version(of: dir.appendingPathComponent("aside.app")), "0.3.0", "the original, moved aside, is untouched")
     }
 
     func testTheRunningCopyIsOnlyTakenWhenItMatchesTheProcess() {
-        // The test runner is no app bundle with a matching version, so there is no target,
-        // and a backend without one refuses before downloading.
-        XCTAssertThrowsError(try UpdateInstaller.checkTarget(nil, current: AppVersion("0.3.0"))) {
+        // The test runner is no app bundle with our id, so there is no target, and a backend
+        // without one refuses before downloading.
+        XCTAssertNil(UpdateInstaller.Target.running())
+        XCTAssertThrowsError(try UpdateInstaller.checkTarget(nil)) {
             XCTAssertEqual($0 as? UpdateInstaller.Failure, .notTheRunningCopy)
         }
     }
 
-    func testIdentityTracksTheDirectoryAndEveryFile() throws {
-        let app = try makeApp(in: "identity", version: "0.3.0")
-        let a = try XCTUnwrap(UpdateInstaller.Identity.of(app))
-        XCTAssertEqual(UpdateInstaller.Identity.of(app), a, "stable")
-        let copy = dir.appendingPathComponent("copy/Curtain.app")
-        try fm.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try fm.copyItem(at: app, to: copy)
-        let b = try XCTUnwrap(UpdateInstaller.Identity.of(copy))
-        XCTAssertEqual(a.content, b.content, "same files")
-        XCTAssertNotEqual(a, b, "but another directory")
-        XCTAssertFalse(a.isSameDirectory(as: b))
-        XCTAssertNil(UpdateInstaller.Identity.of(dir.appendingPathComponent("none.app")))
-        // A Finder .DS_Store inside the bundle isn't a change.
-        try Data([0]).write(to: app.appendingPathComponent("Contents/.DS_Store"))
-        XCTAssertEqual(UpdateInstaller.Identity.of(app), a)
-    }
-
-    /// Every slice of a universal binary is found, so a copy running under Rosetta is still
-    /// recognised as the running copy.
-    func testCDHashesCoverEverySlice() {
-        let hashes = UpdateInstaller.cdhashes(at: URL(fileURLWithPath: "/usr/bin/true"))
-        XCTAssertGreaterThanOrEqual(hashes.count, 2, "arm64e and x86_64")
-    }
-
-    func testCommitExchangesTheTwoCopiesThenDiscardsTheOld() throws {
+    func testCommitExchangesTheTwoCopiesThenTrashesTheOld() throws {
         let installed = try makeApp(in: "installed", version: "0.3.0")
         let s = try stage("0.4.0", over: installed)
         try lenient.commit(s)
         XCTAssertEqual(version(of: installed), "0.4.0")
-        XCTAssertEqual(version(of: s.app), "0.3.0", "the old copy sits in staging until the new one is confirmed")
-        UpdateInstaller.discard(s, committed: true)
+        XCTAssertEqual(version(of: s.app), "0.3.0", "the old copy came out into staging")
+        guard case .trashed = lenient.discard(s, committed: true) else { return XCTFail("not trashed") }
         XCTAssertFalse(fm.fileExists(atPath: s.folder.path))
+        XCTAssertEqual(try trashed().map { version(of: $0) }, ["0.3.0"])
         XCTAssertEqual(version(of: installed), "0.4.0")
     }
 
@@ -346,7 +394,7 @@ final class UpdateInstallerTests: XCTestCase {
             }
             XCTAssertEqual(version(of: installed), "0.3.0")
             XCTAssertEqual(version(of: s.app), "0.4.0")
-            UpdateInstaller.discard(s, committed: false)
+            XCTAssertEqual(i.discard(s, committed: false), .removed)
             XCTAssertEqual(version(of: installed), "0.3.0", "discarding staging never touches the installed app")
             XCTAssertFalse(fm.fileExists(atPath: s.folder.path))
         }
@@ -363,14 +411,17 @@ final class UpdateInstallerTests: XCTestCase {
         XCTAssertEqual(version(of: installed), "0.3.0")
     }
 
-    func testOldCopyIsKeptWhenTheNewOneIsntConfirmedInPlace() throws {
+    /// An exchange that "succeeds" without moving anything: what is in staging goes to the
+    /// Trash (here the new copy), and the installed app is untouched. Nothing is deleted.
+    func testAnExchangeThatMovedNothingStillDeletesNothing() throws {
         let installed = try makeApp(in: "installed", version: "0.3.0")
         let s = try stage("0.4.0", over: installed)
         var i = lenient
-        i.exchange = { _, _ in 0 }  // "succeeds" without moving anything
+        i.exchange = { _, _ in 0 }
         try i.commit(s)
-        UpdateInstaller.discard(s, committed: true)
-        XCTAssertTrue(fm.fileExists(atPath: s.app.path), "staging kept: the installed app isn't the new version")
+        guard case .trashed = i.discard(s, committed: true) else { return XCTFail("not trashed") }
+        XCTAssertEqual(version(of: installed), "0.3.0")
+        XCTAssertEqual(try trashed().map { version(of: $0) }, ["0.4.0"])
     }
 
     func testCommitChecksTheStagedAppAgain() throws {
@@ -390,7 +441,7 @@ final class UpdateInstallerTests: XCTestCase {
     func testAnOversizedFeedIsCutOff() throws {
         let feed = dir.appendingPathComponent("latest.json")
         try Data(repeating: 0x20, count: UpdateLimits.feedBytes + 1).write(to: feed)
-        XCTAssertThrowsError(try awaitResult { try await UpdateInstaller().fetchRelease(from: feed) }) {
+        XCTAssertThrowsError(try awaitResult { [i = testInstaller] in try await i.fetchRelease(from: feed) }) {
             XCTAssertEqual($0 as? UpdateInstaller.Failure, .tooLarge("latest.json"))
         }
     }
@@ -403,7 +454,7 @@ final class UpdateInstallerTests: XCTestCase {
         let out = dir.appendingPathComponent("out", isDirectory: true)
         try fm.createDirectory(at: out, withIntermediateDirectories: true)
         let r1 = try localRelease(image: small, checksum: bigSum)
-        XCTAssertThrowsError(try awaitResult { try await UpdateInstaller().download(r1, into: out) }) {
+        XCTAssertThrowsError(try awaitResult { [i = testInstaller] in try await i.download(r1, into: out) }) {
             XCTAssertEqual($0 as? UpdateInstaller.Failure, .tooLarge("big.sha256"))
         }
 
@@ -415,7 +466,7 @@ final class UpdateInstallerTests: XCTestCase {
         let sum = dir.appendingPathComponent("ok.sha256")
         try Data((String(repeating: "0", count: 64) + "  Curtain.dmg\n").utf8).write(to: sum)
         let r2 = try localRelease(image: big, checksum: sum)
-        XCTAssertThrowsError(try awaitResult { try await UpdateInstaller().download(r2, into: out) }) {
+        XCTAssertThrowsError(try awaitResult { [i = testInstaller] in try await i.download(r2, into: out) }) {
             XCTAssertEqual($0 as? UpdateInstaller.Failure, .tooLarge("big.dmg"))
         }
         XCTAssertFalse(fm.fileExists(atPath: out.appendingPathComponent(ReleaseInfo.diskImageName).path), "partial image removed")
@@ -461,7 +512,7 @@ final class UpdateInstallerTests: XCTestCase {
         guard fm.fileExists(atPath: dmg.path) else { throw XCTSkip("no release image in \(fixture.path)") }
         let probe = dir.appendingPathComponent("probe", isDirectory: true)
         try fm.createDirectory(at: probe, withIntermediateDirectories: true)
-        let app = try UpdateInstaller().extractApp(from: dmg, into: probe)
+        let app = try testInstaller.extractApp(from: dmg, into: probe)
         let real = AppVersion(version(of: app) ?? "")!
         try fm.removeItem(at: probe)
 
@@ -479,14 +530,14 @@ final class UpdateInstallerTests: XCTestCase {
         """
         let feedFile = feedDir.appendingPathComponent("latest.json")
         try Data(json.utf8).write(to: feedFile)
-        let release = try awaitResult { try await UpdateInstaller().fetchRelease(from: feedFile) }
+        let release = try awaitResult { [i = testInstaller] in try await i.fetchRelease(from: feedFile) }
         return (release, real)
     }
 
     func testInstallsAVerifiedReleaseOverTheOldCopy() throws {
         let (release, real) = try fixtureRelease()
         let installed = try makeApp(in: "Applications", version: "0.0.1")
-        let installer = UpdateInstaller()
+        let installer = testInstaller
         let got = try awaitResult { try await installer.install(release, over: installed, current: AppVersion("0.0.1")) }
         XCTAssertEqual(got, real)
         XCTAssertEqual(version(of: installed), real.description)
@@ -502,7 +553,7 @@ final class UpdateInstallerTests: XCTestCase {
     func testTheReleasedAppsDesignatedRequirementIsWhatTheUpdaterDemands() throws {
         let dmg = fixture.appendingPathComponent("Curtain.dmg")
         guard fm.fileExists(atPath: dmg.path) else { throw XCTSkip("no release image") }
-        let app = try UpdateInstaller().extractApp(from: dmg, into: dir)
+        let app = try testInstaller.extractApp(from: dmg, into: dir)
         var code: SecStaticCode?
         XCTAssertEqual(SecStaticCodeCreateWithPath(app as CFURL, [], &code), errSecSuccess)
         var requirement: SecRequirement?
@@ -525,7 +576,7 @@ final class UpdateInstallerTests: XCTestCase {
     func testRefusesAWrongChecksumAndKeepsTheOldCopy() throws {
         let (release, _) = try fixtureRelease(checksum: String(repeating: "0", count: 64))
         let installed = try makeApp(in: "Applications", version: "0.0.1")
-        let installer = UpdateInstaller()
+        let installer = testInstaller
         XCTAssertThrowsError(try awaitResult { try await installer.install(release, over: installed, current: AppVersion("0.0.1")) }) {
             XCTAssertEqual($0 as? UpdateInstaller.Failure, .checksumMismatch)
         }
@@ -544,7 +595,7 @@ final class UpdateInstallerTests: XCTestCase {
         let (release, _) = try fixtureRelease(checksum: UpdateFeed.parseChecksum(sum), image: tampered)
         let installed = try makeApp(in: "Applications", version: "0.0.1")
         let before = try snapshot(installed)
-        let installer = UpdateInstaller()
+        let installer = testInstaller
         XCTAssertThrowsError(try awaitResult { try await installer.install(release, over: installed, current: AppVersion("0.0.1")) }) {
             guard case .untrustedDiskImage = $0 as? UpdateInstaller.Failure else { return XCTFail("\($0)") }
         }
@@ -554,13 +605,13 @@ final class UpdateInstallerTests: XCTestCase {
     func testRefusesAnAppWhoseFilesWereChanged() throws {
         let dmg = fixture.appendingPathComponent("Curtain.dmg")
         guard fm.fileExists(atPath: dmg.path) else { throw XCTSkip("no release image") }
-        let app = try UpdateInstaller().extractApp(from: dmg, into: dir)
+        let app = try testInstaller.extractApp(from: dmg, into: dir)
         let real = AppVersion(version(of: app) ?? "")!
-        XCTAssertNoThrow(try UpdateInstaller().verify(app: app, announced: real, current: AppVersion("0.0.1")))
+        XCTAssertNoThrow(try testInstaller.verify(app: app, announced: real, current: AppVersion("0.0.1")))
         // Change the bundled icon by one byte.
         let handle = try FileHandle(forWritingTo: app.appendingPathComponent("Contents/Resources/AppIcon.icns"))
         try handle.seekToEnd(); try handle.write(contentsOf: Data([0])); try handle.close()
-        XCTAssertThrowsError(try UpdateInstaller().verify(app: app, announced: real, current: AppVersion("0.0.1"))) {
+        XCTAssertThrowsError(try testInstaller.verify(app: app, announced: real, current: AppVersion("0.0.1"))) {
             guard case .untrustedApp = $0 as? UpdateInstaller.Failure else { return XCTFail("\($0)") }
         }
     }
@@ -568,7 +619,7 @@ final class UpdateInstallerTests: XCTestCase {
     func testRefusesAnotherTeamsSignature() throws {
         let (release, _) = try fixtureRelease()
         let installed = try makeApp(in: "Applications", version: "0.0.1")
-        var otherTeam = UpdateInstaller()
+        var otherTeam = testInstaller
         otherTeam.appRequirement = UpdateInstaller.appRequirement(team: "ZZZZZZZZZZ")
         let installer = otherTeam
         XCTAssertThrowsError(try awaitResult { try await installer.install(release, over: installed, current: AppVersion("0.0.1")) }) {
@@ -580,7 +631,7 @@ final class UpdateInstallerTests: XCTestCase {
     func testRefusesAnotherBundleID() throws {
         let (release, _) = try fixtureRelease()
         let installed = try makeApp(in: "Applications", version: "0.0.1")
-        var otherApp = UpdateInstaller()
+        var otherApp = testInstaller
         otherApp.appRequirement = UpdateInstaller.appRequirement(bundleID: "com.laldinsoft.trading-clock")
         let installer = otherApp
         XCTAssertThrowsError(try awaitResult { try await installer.install(release, over: installed, current: AppVersion("0.0.1")) }) {
@@ -592,7 +643,7 @@ final class UpdateInstallerTests: XCTestCase {
     func testRefusesWhenTheAppIsntTheAnnouncedVersion() throws {
         let (release, real) = try fixtureRelease(tag: "v99.0.0")
         let installed = try makeApp(in: "Applications", version: "0.0.1")
-        let installer = UpdateInstaller()
+        let installer = testInstaller
         XCTAssertThrowsError(try awaitResult { try await installer.install(release, over: installed, current: AppVersion("0.0.1")) }) {
             XCTAssertEqual($0 as? UpdateInstaller.Failure, .versionMismatch(expected: "99.0.0", found: real.description))
         }
@@ -602,7 +653,7 @@ final class UpdateInstallerTests: XCTestCase {
     func testDoesNothingWhenNotNewer() throws {
         let (release, real) = try fixtureRelease()
         let installed = try makeApp(in: "Applications", version: real.description)
-        let installer = UpdateInstaller()
+        let installer = testInstaller
         XCTAssertThrowsError(try awaitResult { try await installer.install(release, over: installed, current: real) }) {
             XCTAssertEqual($0 as? UpdateInstaller.Failure, .notNewer(real.description))
         }

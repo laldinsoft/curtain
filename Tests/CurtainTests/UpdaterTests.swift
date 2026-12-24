@@ -42,11 +42,10 @@ final class FakeBackend: UpdateBackend {
         if holdPrepare { await withCheckedContinuation { prepareHold = $0 } }
         if let prepareError { throw prepareError }
         let u = URL(fileURLWithPath: "/nonexistent/staging/Curtain.app")
-        let identity = UpdateInstaller.Identity(device: 1, inode: 1, bundleID: UpdateInstaller.bundleID, version: current?.description,
-                                                build: nil, content: nil)
+        let target = UpdateInstaller.Target(url: URL(fileURLWithPath: "/nonexistent/Curtain.app"), device: 1, inode: 1,
+                                            version: current ?? AppVersion("0.0.1")!)
         return UpdateInstaller.Staged(version: release.version, app: u, folder: u.deletingLastPathComponent(),
-                                      target: .init(url: URL(fileURLWithPath: "/nonexistent/Curtain.app"), identity: identity),
-                                      identity: nil, current: current)
+                                      target: target, current: current)
     }
 
     func reverify(_ staged: UpdateInstaller.Staged) async throws {
@@ -61,7 +60,12 @@ final class FakeBackend: UpdateBackend {
         if let commitError { throw commitError }
     }
 
-    func discard(_ staged: UpdateInstaller.Staged, committed: Bool) { discards.append(committed) }
+    /// What the next committed discard reports (the Trash refusing, for one test).
+    var cleanup: UpdateInstaller.Cleanup = .trashed(nil)
+    func discard(_ staged: UpdateInstaller.Staged, committed: Bool) -> UpdateInstaller.Cleanup {
+        discards.append(committed)
+        return committed ? cleanup : .removed
+    }
     func checkReplaceable() throws {}
     /// False stands for a relaunch helper that couldn't start.
     var relaunchWorks = true
@@ -467,7 +471,7 @@ final class UpdaterTests: XCTestCase {
             func prepare(_ release: ReleaseInfo, current: AppVersion?) async throws -> UpdateInstaller.Staged { throw Down() }
             func reverify(_ staged: UpdateInstaller.Staged) async throws {}
             func swap(_ staged: UpdateInstaller.Staged) throws {}
-            func discard(_ staged: UpdateInstaller.Staged, committed: Bool) {}
+            func discard(_ staged: UpdateInstaller.Staged, committed: Bool) -> UpdateInstaller.Cleanup { .removed }
             func checkReplaceable() throws {}
             func relaunch() -> Bool { true }
         }
@@ -493,7 +497,7 @@ final class UpdaterTests: XCTestCase {
             func prepare(_ r: ReleaseInfo, current: AppVersion?) async throws -> UpdateInstaller.Staged { try await inner.prepare(r, current: current) }
             func reverify(_ s: UpdateInstaller.Staged) async throws { try await inner.reverify(s) }
             func swap(_ s: UpdateInstaller.Staged) throws { try inner.swap(s) }
-            func discard(_ s: UpdateInstaller.Staged, committed: Bool) { inner.discard(s, committed: committed) }
+            func discard(_ s: UpdateInstaller.Staged, committed: Bool) -> UpdateInstaller.Cleanup { inner.discard(s, committed: committed) }
             func checkReplaceable() throws {}
             func relaunch() -> Bool { inner.relaunch() }
         }
@@ -608,6 +612,25 @@ final class UpdaterTests: XCTestCase {
         XCTAssertEqual(backend.fetches, 1, "no more checks: this process is the old copy")
         XCTAssertEqual(backend.commits, 1, "no second exchange")
         XCTAssertEqual(prompts.informed, ["Curtain 0.4.0 is installed.", "Curtain 0.4.0 is installed.", "Curtain 0.4.0 is installed."])
+    }
+
+    /// Round 3: when the Trash refuses the old copy, the status line says where it is, and
+    /// keeps saying so after a restart, until nothing is at that path.
+    func testAnOldCopyTheTrashRefusedIsShownUntilItIsGone() async throws {
+        let left = FileManager.default.temporaryDirectory.appendingPathComponent("curtain-left-\(UUID().uuidString)")
+        try Data([1]).write(to: left)
+        defer { try? FileManager.default.removeItem(at: left) }
+        backend.cleanup = .left(left, "no Trash")
+        autoInstall = false
+        let u = makeUpdater()
+        await u.check(userInitiated: true)
+        XCTAssertEqual(backend.commits, 1)
+        XCTAssertTrue(u.statusText.contains(left.path), u.statusText)
+        let next = makeUpdater()  // the restarted copy, same defaults
+        XCTAssertTrue(next.statusText.contains(left.path))
+        try FileManager.default.removeItem(at: left)
+        XCTAssertFalse(next.statusText.contains(left.path))
+        XCTAssertNil(makeUpdater().leftover, "forgotten once it is gone")
     }
 
     // MARK: Trading Clock's tests, restored
