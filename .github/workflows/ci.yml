@@ -7,7 +7,8 @@ on:
 
 jobs:
   test-and-build:
-    runs-on: macos-15
+    # The same runner as the Release workflow, so CI tests what a release is built with.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
       - name: Check shell syntax
@@ -16,6 +17,8 @@ jobs:
         run: swift test
       - name: Build universal app
         run: ./scripts/build.sh
+      - name: Check it still runs on Intel and Apple Silicon
+        run: lipo dist/Curtain.app/Contents/MacOS/Curtain -verify_arch arm64 x86_64
       - name: Probe the controls (reads only, changes nothing)
         run: dist/Curtain.app/Contents/MacOS/Curtain --probe
       - name: Redraw the icon

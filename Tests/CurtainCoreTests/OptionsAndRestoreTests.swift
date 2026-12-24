@@ -15,6 +15,31 @@ final class OptionsAndRestoreTests: XCTestCase {
         XCTAssertTrue(back.keyboardLightOff)
         XCTAssertFalse(back.dimDisplay)
         XCTAssertFalse(back.keepAwake)
+        XCTAssertTrue(back.autoCheckUpdates)
+        XCTAssertTrue(back.autoInstallUpdates)
+    }
+
+    func testUpdateSwitchesDefaultOnAndRoundTrip() {
+        let name = "curtain-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        // Someone upgrading from 0.3.0 has saved the three old keys only; the new ones default on.
+        defaults.set(false, forKey: "keepAwake")
+        let old = CurtainOptions(defaults: defaults)
+        XCTAssertFalse(old.keepAwake)
+        XCTAssertTrue(old.autoCheckUpdates)
+        XCTAssertTrue(old.installsUpdatesAutomatically)
+
+        var o = old
+        o[.autoInstallUpdates] = false
+        o.save(to: defaults)
+        XCTAssertFalse(CurtainOptions(defaults: defaults).autoInstallUpdates)
+        XCTAssertTrue(CurtainOptions(defaults: defaults).autoCheckUpdates)
+
+        // With checking off, nothing installs by itself, whatever the install switch says.
+        o = CurtainOptions(autoCheckUpdates: false, autoInstallUpdates: true)
+        XCTAssertFalse(o.installsUpdatesAutomatically)
+        XCTAssertEqual(CurtainOptions.Key.allCases.count, 5)
     }
 
     private func tempStore() -> RestoreStore {

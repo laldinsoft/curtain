@@ -24,6 +24,31 @@ The **Release** workflow checks the tag matches `Info.plist`, runs
 `scripts/release.sh`, and publishes the release. Notarization uploads the app
 twice (the app, then the disk image), so expect 10–20 minutes.
 
+## What the in-app updater relies on
+
+From the release after 0.3.0, the app updates itself from
+`api.github.com/repos/laldinsoft/curtain/releases/latest`. Every release
+must therefore:
+
+- be tagged `vX.Y.Z` (numbers only) and not be a draft or pre-release; a
+  pre-release is the way to publish a build the updater must not offer;
+- carry the assets `Curtain.dmg` and `Curtain.dmg.sha256` under exactly
+  those names;
+- hold an app whose `CFBundleShortVersionString` equals the tag, with bundle id
+  `com.laldinsoft.curtain`, signed with the Developer ID of team
+  `A8F2K75G7M` and notarized with the ticket stapled. `scripts/release.sh`
+  already does all of this.
+
+A release that misses any of these is refused by every installed copy, so it is
+never half-installed. Publishing a release starts automatic installs on users'
+Macs within a day, each one waiting until that Mac's curtain has been open for a
+minute. The bundle id and the team must never change: they are also what macOS
+ties the app's Accessibility access to.
+
+A debug build (`swift build`, not `make build`) takes `--update-feed <file>`, a
+local JSON file in the shape of GitHub's `releases/latest` whose asset links
+may be `file:` URLs, for trying the updater against a local image.
+
 ## Releasing from a Mac instead
 
 With the Developer ID certificate in your keychain and notary credentials

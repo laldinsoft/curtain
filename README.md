@@ -25,8 +25,11 @@ everything keeps running underneath. Press **Esc** and it all comes back.
   after a crash.
 - **Keeps the Mac awake** while closed, so it doesn't sleep or lock behind the curtain:
   long downloads, builds, trading bots and backups carry on. This can be turned off.
-- **Stays out of the way.** No window, no Dock icon, no account, no network access, no
-  telemetry.
+- **Stays out of the way.** No window, no Dock icon, no account, no telemetry.
+- **Goes online for one thing only: updates.** At launch and once a day Curtain reads this
+  repository's releases on GitHub, and when there is a newer version it downloads it from
+  there. Nothing about you is sent beyond an ordinary web request, which names the app and
+  its version. **Updates ▸ Check Automatically** in the menu turns this off.
 
 ## Download
 
@@ -40,8 +43,29 @@ everything keeps running underneath. Press **Esc** and it all comes back.
 The download is signed by Laldinsoft Ltd and notarized by Apple, so it opens normally. No
 permissions are needed for the curtain itself; to let apps and agents keep typing and
 clicking behind it, choose **While Closed ▸ Let Apps and Agents Type and Click** and allow
-Curtain in Privacy & Security ▸ Accessibility. To update, download the new version and replace the app in
-Applications. To uninstall, quit Curtain from its menu and move it to the Trash.
+Curtain in Privacy & Security ▸ Accessibility. To uninstall, quit Curtain from its menu and
+move it to the Trash.
+
+### Updates
+
+From the release after 0.3.0, Curtain updates itself. It checks this repository's releases
+at launch and once a day and downloads a new version when there is one. The new version goes
+in only if its checksum matches and it is signed by Laldinsoft and notarized by Apple; it then
+replaces the app in one step, wherever the app is kept, and Curtain reopens. The new version
+has the same bundle id and Developer ID signature, which is what macOS ties Accessibility
+access to, so that access stays.
+
+**Nothing about an update happens while the curtain is closed.** Reopening the app would light
+the screen and release the keyboard, so an update never installs, relaunches or shows a window
+while the curtain is closed, closing or opening. An automatic install waits until the curtain has
+been open for a minute; if you close it during a download, the install waits until it is open again.
+
+**Updates ▸ Check for Updates…** in the menu checks at once. **Updates ▸ Check Automatically**
+turns off the daily check, and **Install Automatically** turns off only the installing; with
+installing off, a new version waits in the menu as **Install X.Y.Z and Relaunch**.
+
+Curtain 0.3.0 and earlier have no updater: download the new version once, by hand, and replace
+the app in Applications. After that it updates itself.
 
 ## Using it
 
@@ -53,6 +77,9 @@ Applications. To uninstall, quit Curtain from its menu and move it to the Trash.
 | While Closed ▸ Dim the Display | on by default; takes brightness to zero as well as covering the screen |
 | While Closed ▸ Keep Mac Awake | on by default; off lets macOS sleep and lock as usual |
 | While Closed ▸ Let Apps and Agents Type and Click | on once Curtain has Accessibility access; until then all input, software included, is blocked |
+| Updates ▸ Check Automatically | on by default; checks at launch and once a day |
+| Updates ▸ Install Automatically | on by default; installs only while the curtain is open, then reopens Curtain |
+| Updates ▸ Check for Updates… | checks now and offers a new version |
 | Launch at Login | from the menu |
 
 ### What it does and doesn't do
@@ -93,6 +120,10 @@ make install        # builds dist/Curtain.app and copies it to /Applications
 runs the unit tests; `make icon` redraws the icon. See [RELEASING.md](RELEASING.md) for the
 signed, notarized release process.
 
+A copy built from source updates itself like any other: when a release newer than its
+version is published, it replaces your build with Laldinsoft's. Turn off **Updates ▸ Check
+Automatically** to keep your own.
+
 ### Debug flags
 
 ```bash
@@ -104,9 +135,9 @@ dist/Curtain.app/Contents/MacOS/Curtain --close-for 5    # close at launch and o
 
 | Path | What |
 |---|---|
-| `Sources/CurtainCore` | Pure logic: the curtain's phases, the wake key, the shortcut, the options and the restore record. Unit-tested. |
-| `Sources/Curtain` | The app: menu bar menu, Carbon hot keys, the black covers, keyboard backlight and display brightness, power assertion. |
-| `Tests` | `swift test` |
+| `Sources/CurtainCore` | Pure logic: the curtain's phases, the wake key, the shortcut, the options, the restore record, and the update feed and when an update may go in. Unit-tested. |
+| `Sources/Curtain` | The app: menu bar menu, Carbon hot keys, the black covers, keyboard backlight and display brightness, power assertion, the updater and its installer. |
+| `Tests` | `swift test`. The installer's end-to-end tests also need a published `Curtain.dmg` and `Curtain.dmg.sha256` in `tmp/update-fixture/`; without them they are skipped. |
 | `icon/` | `make-icon.swift` draws the icon in code; `build-icns.sh` packs `Resources/AppIcon.icns`. |
 | `scripts/` | `build.sh` assembles and signs the app; `release.sh` notarizes and builds the DMG. |
 

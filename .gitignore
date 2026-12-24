@@ -6,6 +6,9 @@ dist/
 *.xcworkspace
 xcuserdata/
 
+# Worktrees and local fixtures (tmp/update-fixture/ holds a release image for the updater's tests)
+/tmp/
+
 # Icon working files; Resources/AppIcon.icns and docs/icon.png are committed
 icon/out/
 

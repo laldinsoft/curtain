@@ -13,6 +13,8 @@ let package = Package(
             .linkedFramework("AppKit"), .linkedFramework("Carbon"),
             .linkedFramework("IOKit"), .linkedFramework("ServiceManagement")
         ]),
-        .testTarget(name: "CurtainCoreTests", dependencies: ["CurtainCore"])
+        .testTarget(name: "CurtainCoreTests", dependencies: ["CurtainCore"]),
+        // The updater and its installer (AppKit, nothing shown, the curtain never closed).
+        .testTarget(name: "CurtainTests", dependencies: ["Curtain", "CurtainCore"])
     ]
 )
