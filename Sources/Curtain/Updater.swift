@@ -145,7 +145,7 @@ final class Updater {
         self.isQuiet = isQuiet
         self.closeCount = closeCount
         lastChecked = defaults.object(forKey: "lastUpdateCheck") as? Date
-        leftover = defaults.string(forKey: "updateLeftover").flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
+        leftover = defaults.string(forKey: "updateLeftover").flatMap { Self.mayExist($0) ? $0 : nil }
     }
 
     /// The app's own updater: GitHub, the real installer, the update windows.
@@ -160,8 +160,14 @@ final class Updater {
     }
 
     var statusText: String {
-        guard let leftover, FileManager.default.fileExists(atPath: leftover) else { return stateText }
-        return "\(stateText) · the previous version couldn't go to the Trash and is at \(leftover)"
+        guard let leftover, Self.mayExist(leftover) else { return stateText }
+        return "\(stateText) · the previous version didn't go to the Trash and may still be at \(leftover)"
+    }
+
+    /// False only when nothing is certainly at `path`; a lookup that fails otherwise counts as there.
+    nonisolated static func mayExist(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 || errno != ENOENT
     }
 
     private var stateText: String {

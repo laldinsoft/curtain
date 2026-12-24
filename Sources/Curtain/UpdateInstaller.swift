@@ -377,6 +377,11 @@ struct UpdateInstaller: Sendable {
                 NSLog("Curtain: the previous copy is still at %@: %@", staged.app.path, error.localizedDescription)
                 return .left(staged.app, error.localizedDescription)
             }
+        } else if errno != ENOENT {
+            // Can't tell whether it is there: keep the path rather than call it clean.
+            let why = String(cString: strerror(errno))
+            NSLog("Curtain: the previous copy may still be at %@: %@", staged.app.path, why)
+            return .left(staged.app, why)
         }
         rmdir(staged.folder.path)  // only if empty
         return outcome

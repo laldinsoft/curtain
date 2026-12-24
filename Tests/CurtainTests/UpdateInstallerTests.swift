@@ -323,6 +323,23 @@ final class UpdateInstallerTests: XCTestCase {
         XCTAssertEqual(version(of: s.app), "0.3.0", "still there")
     }
 
+    /// QA round 3: after the exchange the staging folder can't be searched, so there's no
+    /// telling whether the old copy is in it. It is reported as left, at its path, and the
+    /// Trash isn't tried; once access is back it is there, intact.
+    func testAnOldCopyThatCantBeLookedUpIsReportedAsLeft() throws {
+        let installed = try makeApp(in: "installed", version: "0.3.0")
+        let s = try stage("0.4.0", over: installed, folder: "staging-unsearchable")
+        try lenient.commit(s)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: s.folder.path)
+        let result = lenient.discard(s, committed: true)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: s.folder.path)
+        guard case .left(let url, _) = result else { return XCTFail("called clean: \(result)") }
+        XCTAssertEqual(url, s.app)
+        XCTAssertEqual(version(of: s.app), "0.3.0", "the old copy is there")
+        XCTAssertEqual(try trashed(), [])
+        XCTAssertTrue(Updater.mayExist(s.app.path))
+    }
+
     /// Staging that never went in is our own private folder and goes whole, whatever is in it
     /// (QA round 2 cases 0–3 and 5). A removal that fails says so (case 4).
     func testStagingThatNeverWentInIsRemovedWholeOrReported() throws {
