@@ -26,10 +26,11 @@ everything keeps running underneath. Press **Esc** and it all comes back.
 - **Keeps the Mac awake** while closed, so it doesn't sleep or lock behind the curtain:
   long downloads, builds, trading bots and backups carry on. This can be turned off.
 - **Stays out of the way.** No window, no Dock icon, no account, no telemetry.
-- **Goes online for one thing only: updates.** At launch and once a day Curtain reads this
-  repository's releases on GitHub, and when there is a newer version it downloads it from
-  there. Nothing about you is sent beyond an ordinary web request, which names the app and
-  its version. **Updates ▸ Check Automatically** in the menu turns this off.
+- **Goes online for one thing only: updates.** About 30 seconds after it starts, and then about
+  once a day while it runs, Curtain reads the description of this repository's latest release
+  on GitHub. When there is a newer version and **Install Automatically** is on, it downloads it
+  from there too. Nothing about you is sent beyond an ordinary web request, which names the app
+  and its version. **Updates ▸ Check Automatically** in the menu turns the checks off.
 
 ## Download
 
@@ -48,21 +49,35 @@ move it to the Trash.
 
 ### Updates
 
-From the release after 0.3.0, Curtain updates itself. It checks this repository's releases
-at launch and once a day and downloads a new version when there is one. The new version goes
-in only if its checksum matches and it is signed by Laldinsoft and notarized by Apple; it then
-replaces the app in one step, wherever the app is kept, and Curtain reopens. The new version
-has the same bundle id and Developer ID signature, which is what macOS ties Accessibility
-access to, so that access stays.
+From the release after 0.3.0, Curtain updates itself. It checks this repository's latest
+release about 30 seconds after it starts and then about once a day while it runs (a Mac that
+is asleep, or a copy with checking off, doesn't check). A new version goes in only if its
+checksum matches, it is signed by Laldinsoft and notarized by Apple, and it is newer than the
+copy that is running. It then takes that copy's place in one step and Curtain reopens. If the
+copy was moved, replaced or changed since Curtain started, if its folder can't be changed, or
+if its disk can't swap two folders in one step, nothing is replaced. Curtain says why in a
+window if you asked for the update, and otherwise on the menu's update line.
 
-**Nothing about an update happens while the curtain is closed.** Reopening the app would light
-the screen and release the keyboard, so an update never installs, relaunches or shows a window
-while the curtain is closed, closing or opening. An automatic install waits until the curtain has
-been open for a minute; if you close it during a download, the install waits until it is open again.
+**What waits for the curtain.** Reopening the app would light the screen and release the
+keyboard, so an update never installs, restarts Curtain or shows a window while the curtain is
+closed, closing or opening. Checking, downloading and verifying can still happen behind it.
+- An automatic install waits until the curtain has been open for a minute.
+- An install you click while the curtain is open goes in as soon as it is downloaded and
+  verified. If the curtain closes before then, it waits until the curtain has been open for a minute.
+- **Not Now** cancels an install you clicked earlier, and holds back an automatic install of that
+  version for a day.
 
 **Updates ▸ Check for Updates…** in the menu checks at once. **Updates ▸ Check Automatically**
-turns off the daily check, and **Install Automatically** turns off only the installing; with
-installing off, a new version waits in the menu as **Install X.Y.Z and Relaunch**.
+turns off the checks at launch and every day. **Install Automatically** turns off only the
+downloading and installing: a new version that a check finds is offered when you check, and
+waits in the menu as **Install X.Y.Z and Relaunch**.
+
+**Accessibility access.** macOS ties it to the app's bundle id and Developer ID signature,
+and every release published here has the same ones, so when one release replaces another the
+access is expected to carry over.
+If **While Closed ▸ Let Apps and Agents Type and Click** says **Needs Access…** after an update,
+choose it to allow Curtain again. If that isn't enough, remove Curtain from System Settings ▸
+Privacy & Security ▸ Accessibility with **−** and allow it again.
 
 Curtain 0.3.0 and earlier have no updater: download the new version once, by hand, and replace
 the app in Applications. After that it updates itself.
@@ -72,13 +87,13 @@ the app in Applications. After that it updates itself.
 | | |
 |---|---|
 | Close the curtain | **⌃⌥C**, or **Close Curtain** in the menu bar menu |
-| Open it | **Esc** (⌃⌥C works too) |
+| Open it | **Esc**. ⌃⌥C opens it too while Curtain has no Accessibility access; with access, only Esc on the keyboard does |
 | While Closed ▸ Turn Off Keyboard Light | on by default; greyed out on a Mac without a backlit keyboard |
 | While Closed ▸ Dim the Display | on by default; takes brightness to zero as well as covering the screen |
 | While Closed ▸ Keep Mac Awake | on by default; off lets macOS sleep and lock as usual |
 | While Closed ▸ Let Apps and Agents Type and Click | on once Curtain has Accessibility access; until then all input, software included, is blocked |
-| Updates ▸ Check Automatically | on by default; checks at launch and once a day |
-| Updates ▸ Install Automatically | on by default; installs only while the curtain is open, then reopens Curtain |
+| Updates ▸ Check Automatically | on by default; checks about 30 s after Curtain starts and about once a day while it runs |
+| Updates ▸ Install Automatically | on by default; downloads a new version and installs it once the curtain has been open for a minute, then reopens Curtain |
 | Updates ▸ Check for Updates… | checks now and offers a new version |
 | Launch at Login | from the menu |
 
@@ -122,7 +137,9 @@ signed, notarized release process.
 
 A copy built from source updates itself like any other: when a release newer than its
 version is published, it replaces your build with Laldinsoft's. Turn off **Updates ▸ Check
-Automatically** to keep your own.
+Automatically** to keep your own. Your build is signed differently from a release, so after a
+release replaces it you will probably need to allow Accessibility access again (see
+[Updates](#updates)).
 
 ### Debug flags
 

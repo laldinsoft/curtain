@@ -17,8 +17,10 @@ import Security
 /// - Gatekeeper accepts it (`spctl --assess`);
 /// - its version is the one the release announced, and newer than the running one.
 ///
-/// The same bundle id and the same Developer ID team are also what macOS's Accessibility
-/// permission is tied to (the app's designated requirement), so a replaced copy keeps it.
+/// The same bundle id and the same Developer ID team make up the released app's designated
+/// requirement, which is what macOS records for Accessibility access, so one release replacing
+/// another is expected to keep it (not tested live). A source build is signed ad hoc, with a
+/// different designated requirement, and will probably need access granted again.
 struct UpdateInstaller: Sendable {
     static let teamID = "A8F2K75G7M"
     static let bundleID = "com.laldinsoft.curtain"
