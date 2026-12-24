@@ -311,6 +311,16 @@ final class UpdateInstallerTests: XCTestCase {
         XCTAssertNotEqual(a, b, "but another directory")
         XCTAssertFalse(a.isSameDirectory(as: b))
         XCTAssertNil(UpdateInstaller.Identity.of(dir.appendingPathComponent("none.app")))
+        // A Finder .DS_Store inside the bundle isn't a change.
+        try Data([0]).write(to: app.appendingPathComponent("Contents/.DS_Store"))
+        XCTAssertEqual(UpdateInstaller.Identity.of(app), a)
+    }
+
+    /// Every slice of a universal binary is found, so a copy running under Rosetta is still
+    /// recognised as the running copy.
+    func testCDHashesCoverEverySlice() {
+        let hashes = UpdateInstaller.cdhashes(at: URL(fileURLWithPath: "/usr/bin/true"))
+        XCTAssertGreaterThanOrEqual(hashes.count, 2, "arm64e and x86_64")
     }
 
     func testCommitExchangesTheTwoCopiesThenDiscardsTheOld() throws {

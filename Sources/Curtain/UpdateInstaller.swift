@@ -138,7 +138,8 @@ struct UpdateInstaller: Sendable {
             guard let target = capture(bundle.bundleURL) else { return nil }
             let running = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
             guard target.identity.version == running else { return nil }
-            if let mine = UpdateInstaller.runningCDHash(), UpdateInstaller.cdhash(at: target.url) != mine { return nil }
+            // Any slice: under Rosetta the running code is the x86_64 one.
+            if let mine = UpdateInstaller.runningCDHash(), !UpdateInstaller.cdhashes(at: target.url).contains(mine) { return nil }
             return target
         }
     }
@@ -475,14 +476,21 @@ struct UpdateInstaller: Sendable {
         return status == errSecSuccess ? nil : message(status)
     }
 
-    /// The cdhash of the signed code at `url`, or nil if it isn't signed.
-    static func cdhash(at url: URL) -> Data? {
-        var code: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code else { return nil }
-        var info: CFDictionary?
-        guard SecCodeCopySigningInformation(code, [], &info) == errSecSuccess,
-              let dict = info as? [String: Any] else { return nil }
-        return dict[kSecCodeInfoUnique as String] as? Data
+    /// The cdhashes of the signed code at `url`, one per architecture slice found.
+    static func cdhashes(at url: URL) -> Set<Data> {
+        var out = Set<Data>()
+        for arch in [nil, "arm64", "arm64e", "x86_64"] as [String?] {
+            var code: SecStaticCode?
+            let attributes = arch.map { [kSecCodeAttributeArchitecture as String: $0] as CFDictionary }
+            let status = attributes.map { SecStaticCodeCreateWithPathAndAttributes(url as CFURL, [], $0, &code) }
+                ?? SecStaticCodeCreateWithPath(url as CFURL, [], &code)
+            guard status == errSecSuccess, let code else { continue }
+            var info: CFDictionary?
+            guard SecCodeCopySigningInformation(code, [], &info) == errSecSuccess,
+                  let unique = (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data else { continue }
+            out.insert(unique)
+        }
+        return out
     }
 
     /// The cdhash of this process's own code, or nil if it isn't signed.
@@ -504,7 +512,8 @@ struct UpdateInstaller: Sendable {
         let fm = FileManager.default
         guard let entries = fm.subpaths(atPath: url.path) else { return nil }
         var hasher = SHA256()
-        for rel in entries.sorted() {
+        // Finder may drop a .DS_Store into a bundle someone browsed; it isn't part of the app.
+        for rel in entries.sorted() where (rel as NSString).lastPathComponent != ".DS_Store" {
             let path = url.appendingPathComponent(rel).path
             guard let type = (try? fm.attributesOfItem(atPath: path))?[.type] as? FileAttributeType else { return nil }
             hasher.update(data: Data("\(rel)\u{0}\(type.rawValue)\u{0}".utf8))
